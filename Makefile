@@ -50,7 +50,7 @@ override pg_regress_clean_files = test/results/ test/regression.diffs test/regre
 
 up:
 	docker compose up -d --wait --build
-	./mkcluster.sh
+	docker exec -it $(shell echo $${PWD##*/})-valkey-1-1 valkey-cli --cluster create valkey-1:6379 valkey-2:6379 valkey-3:6379 --cluster-replicas 0 --cluster-yes || true
 	PGPASSWORD=password psql -h localhost -U postgres -f init.sql
 down:
 	docker compose down
