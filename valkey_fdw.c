@@ -32,6 +32,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <netdb.h> //hostent
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
 #include <valkey/valkey.h>
 #include <valkey/cluster.h>
 
@@ -250,6 +255,10 @@ static valkey_protocol valkeyGetProtocol(char *address);
 static char *valkeyGetAddress(char *url);
 static char *valkeyGetUsername(char *url);
 static char *valkeyGetPassword(char *url);
+static char *valkeyGetIP(char *address);
+
+static bool isip(char *address);
+static int getip(char * hostname , char* ip);
 
 static List *valkeyPlanForeignModify(PlannerInfo *root,
 					   ModifyTable *plan,
@@ -600,7 +609,7 @@ valkeyGetOptions(Oid foreigntableid, valkeyTableOptions *table_options)
 		{
 			url = defGetString(def);
 			table_options->protocol = valkeyGetProtocol(url);
-			table_options->address = valkeyGetAddress(url);
+			table_options->address = valkeyGetIP(valkeyGetAddress(url));
 			table_options->username = valkeyGetUsername(url);
 			table_options->password = valkeyGetPassword(url);
 		}
@@ -669,6 +678,101 @@ static valkey_protocol valkeyGetProtocol(char *address)
 	return protocol;
 }
 
+static bool isip(char *address)
+{
+	char *colon = strchr(address, ':');
+	if (colon)
+	{
+		char *addr = pnstrdup(address, colon - address);
+		if (inet_aton(addr, NULL))
+			return true;
+	}
+	return false;
+}
+
+static int getip(char * hostname , char* ip)
+{
+	struct hostent *he;
+	struct in_addr **addr_list;
+	int i;
+
+	if ( (he = gethostbyname( hostname ) ) == NULL)
+	{
+		// get the host info
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+				 errmsg("gethostbyname failed: %s", hostname)
+				 ));
+		return 1;
+	}
+
+	addr_list = (struct in_addr **) he->h_addr_list;
+
+	for(i = 0; addr_list[i] != NULL; i++)
+	{
+		//Return the first one;
+		strcpy(ip , inet_ntoa(*addr_list[i]) );
+		return 0;
+	}
+
+	return 1;
+}
+
+/*
+ * get IP from address
+ */
+static char *valkeyGetIP(char *address)
+{
+	char *retaddr;
+	char *addr;
+	char *ip;
+	int   retval;
+
+	if (isip(address))
+		return address;
+	else
+	{
+		char *colon = strchr(address, ':');
+		if (colon)
+		{
+#ifdef DEBUG
+		elog(NOTICE, "valkeyGetIP: %s %s", address, colon);
+#endif
+			char *colon2 = palloc(strlen(colon) + 1);
+			strncpy(colon2, colon, strlen(colon) + 1);
+			addr = pnstrdup(address, colon - address);
+			// dns lookup
+			retval = getip(addr, ip);
+			if (retval == 0)
+			{
+				// retval = ip + port
+				retaddr = pnstrdup(ip, strlen(ip) + strlen(colon2));
+				// append port
+				strncat(retaddr, colon2, strlen(colon2));
+#ifdef DEBUG
+				elog(NOTICE, "valkeyGetIP: %s, colon %s", retaddr, colon2);
+#endif
+				return retaddr;
+			}
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+						 errmsg("invalid address: %s", address)
+						 ));
+		}
+		else
+		{
+			retval = getip(address, ip);
+			if (retval == 0)
+				return ip;
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+						 errmsg("invalid address: %s", address)
+						 ));
+		}
+	}
+}
 /*
  * get address from url
  */
@@ -1530,7 +1634,6 @@ static valkeyReply * valkeyClusterCommandToNodes(valkeyClusterContext *cc, const
 
 	va_list  ap;
 	char    *cmd;
-	int      i;
 	int      err = 0;
 
 	va_start(ap, format);
@@ -1543,15 +1646,9 @@ static valkeyReply * valkeyClusterCommandToNodes(valkeyClusterContext *cc, const
 				 ));
 	}
 	va_end(ap);
-#ifdef DEBUG
-	elog(NOTICE, "valkeyClusterCommandToNodes %s", cmd);
-#endif
 	valkeyClusterInitNodeIterator(&iter, cc);
 	while ((node = valkeyClusterNodeNext(&iter)) != NULL)
 	{
-#ifdef DEBUG
-		elog(NOTICE, "valkeyClusterCommandToNode %d, %s %s", i++, node->name, cmd);
-#endif
 		reply = valkeyClusterCommandToNode(cc, node, cmd);
 		if (reply && reply->type != VALKEY_REPLY_ERROR)
 		{
@@ -1563,14 +1660,11 @@ static valkeyReply * valkeyClusterCommandToNodes(valkeyClusterContext *cc, const
 					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
 					 errmsg("failed to get the database size: %d, %s", cc->err, cc->err ? cc->errstr : "")
 					 ));
-			//valkeyClusterFree(cc);
+			//valkeyClusterFree(cc); // @todo: this is a bug
 		}
-#ifdef DEBUG
-		elog(NOTICE, "valkeyClusterCommandToNode %d, %s %s done, freeing", i, node->name, cmd);
-#endif
 		freeReplyObject(reply);
 	}
-	//pfree(cmd);
+	//pfree(cmd); // @todo: this is a bug
 	return clusterReply;
 }
 

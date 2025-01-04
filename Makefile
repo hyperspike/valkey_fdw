@@ -2,7 +2,7 @@
 #
 #                foreign-data wrapper for Valkey
 #
-# Copyright (c) 2011,2013 PostgreSQL Global Development Group
+# Copyright (c) 2011,2013,2025 PostgreSQL Global Development Group
 #
 # This software is released under the PostgreSQL Licence
 #
@@ -18,7 +18,7 @@
 MODULE_big = valkey_fdw
 OBJS = valkey_fdw.o
 
-PG_CFLAGS = -DDEBUG
+#PG_CFLAGS = -DDEBUG
 
 EXTENSION = valkey_fdw
 DATA = valkey_fdw--1.0.sql
@@ -49,8 +49,8 @@ endif
 override pg_regress_clean_files = test/results/ test/regression.diffs test/regression.out tmp_check/ log/
 
 up:
-	docker compose up
+	docker compose up -d --wait --build
 	./mkcluster.sh
-	./init.sh
+	PGPASSWORD=password psql -h localhost -U postgres -f init.sql
 down:
 	docker compose down
