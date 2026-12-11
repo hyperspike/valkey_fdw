@@ -11,30 +11,32 @@ $function$
 
 
 
-create server localredis foreign data wrapper redis_fdw;
+\getenv server_options VALKEY_SERVER_OPTIONS
+create server localvalkey foreign data wrapper valkey_fdw
+       options (:server_options);
 
-create user mapping for public server localredis;
+create user mapping for public server localvalkey;
 
 -- tables for all 5 data types (4 structured plus scalar)
 
 create foreign table db15(key text, value text)
-       server localredis
+       server localvalkey
        options (database '15');
 
 create foreign table db15_hash(key text, value text)
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'hash');
 
 create foreign table db15_set(key text, value text)
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'set');
 
 create foreign table db15_list(key text, value text)
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'list');
 
 create foreign table db15_zset(key text, value text)
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'zset');
 
 -- make sure they are all empty - if any are not stop the script right now
@@ -61,7 +63,7 @@ $$;
 
 -- ok, empty, so now run the setup script
 
-\! redis-cli < test/sql/redis_setup
+\! sh test/valkey_cli.sh load
 
 select * from db15 order by key;
 
@@ -70,15 +72,15 @@ select * from db15 where key = 'foo';
 -- hash
 
 create foreign table db15_hash_prefix(key text, value text)
-       server localredis
+       server localvalkey
        options (tabletype 'hash', tablekeyprefix 'hash', database '15');
 
 create foreign table db15_hash_prefix_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'hash', tablekeyprefix 'hash', database '15');
 
 create foreign table db15_hash_keyset_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'hash', tablekeyset 'hkeys', database '15');
 
 select * from db15_hash_prefix order by key;
@@ -103,19 +105,19 @@ order by key;
 -- set
 
 create foreign table db15_set_prefix(key text, value text)
-       server localredis
+       server localvalkey
        options (tabletype 'set', tablekeyprefix 'set', database '15');
 
 create foreign table db15_set_prefix_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'set', tablekeyprefix 'set', database '15');
 
 create foreign table db15_set_keyset_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'set', tablekeyset 'skeys', database '15');
 
 -- need to use atsort() on set results to get predicable output
--- since redis will give them back in arbitrary order
+-- since valkey will give them back in arbitrary order
 -- means we can't show the actual value for db15_set_prefix which has it as a
 -- single text field
 
@@ -131,15 +133,15 @@ select key, atsort(value) as value from db15_set_keyset_array where key = 'set1'
 -- list
 
 create foreign table db15_list_prefix(key text, value text)
-       server localredis
+       server localvalkey
        options (tabletype 'list', tablekeyprefix 'list', database '15');
 
 create foreign table db15_list_prefix_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'list', tablekeyprefix 'list', database '15');
 
 create foreign table db15_list_keyset_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'list', tablekeyset 'lkeys', database '15');
 
 select * from db15_list_prefix order by key;
@@ -154,15 +156,15 @@ select * from db15_list_keyset_array where key = 'list1';
 -- zset
 
 create foreign table db15_zset_prefix(key text, value text)
-       server localredis
+       server localvalkey
        options (tabletype 'zset', tablekeyprefix 'zset', database '15');
 
 create foreign table db15_zset_prefix_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'zset', tablekeyprefix 'zset', database '15');
 
 create foreign table db15_zset_keyset_array(key text, value text[])
-       server localredis
+       server localvalkey
        options (tabletype 'zset', tablekeyset 'zkeys', database '15');
 
 select * from db15_zset_prefix order by key;
@@ -177,7 +179,7 @@ select * from db15_zset_keyset_array where key = 'zset1';
 -- singleton scalar
 
 create foreign table db15_1key(value text)
-       server localredis
+       server localvalkey
        options (singleton_key 'foo', database '15');
 
 select * from db15_1key;
@@ -185,7 +187,7 @@ select * from db15_1key;
 -- singleton hash
 
 create foreign table db15_1key_hash(key text, value text)
-       server localredis
+       server localvalkey
        options (tabletype 'hash', singleton_key 'hash1', database '15');
 
 select * from db15_1key_hash order by key;
@@ -194,7 +196,7 @@ select * from db15_1key_hash order by key;
 -- singleton set
 
 create foreign table db15_1key_set(value text)
-       server localredis
+       server localvalkey
        options (tabletype 'set', singleton_key 'set1', database '15');
 
 select * from db15_1key_set order by value;
@@ -203,7 +205,7 @@ select * from db15_1key_set order by value;
 -- singleton list
 
 create foreign table db15_1key_list(value text)
-       server localredis
+       server localvalkey
        options (tabletype 'list', singleton_key 'list1', database '15');
 
 select * from db15_1key_list order by value;
@@ -212,7 +214,7 @@ select * from db15_1key_list order by value;
 -- singleton zset
 
 create foreign table db15_1key_zset(value text)
-       server localredis
+       server localvalkey
        options (tabletype 'zset', singleton_key 'zset1', database '15');
 
 select * from db15_1key_zset order by value;
@@ -221,7 +223,7 @@ select * from db15_1key_zset order by value;
 -- singleton zset with scores
 
 create foreign table db15_1key_zset_scores(value text, score numeric)
-       server localredis
+       server localvalkey
        options (tabletype 'zset', singleton_key 'zset1', database '15');
 
 select * from db15_1key_zset_scores order by score desc;
@@ -231,12 +233,12 @@ select * from db15_1key_zset_scores order by score desc;
 
 -- first clean the database again
 
-\! redis-cli < test/sql/redis_clean
+\! sh test/valkey_cli.sh clean
 
 -- singleton scalar table
 
 create foreign table db15_w_1key_scalar(val text)
-       server localredis
+       server localvalkey
        options (singleton_key 'w_1key_scalar', database '15');
 
 select * from db15_w_1key_scalar;
@@ -262,7 +264,7 @@ select * from db15_w_1key_scalar;
 -- singleton hash
 
 create foreign table db15_w_1key_hash(key text, val text)
-       server localredis
+       server localvalkey
        options (singleton_key 'w_1key_hash', tabletype 'hash', database '15');
 
 select * from db15_w_1key_hash;
@@ -294,7 +296,7 @@ select * from db15_w_1key_hash order by key;
 -- singleton list
 
 create foreign table db15_w_1key_list(val text)
-       server localredis
+       server localvalkey
        options (singleton_key 'w_1key_list', tabletype 'list', database '15');
 
 select * from db15_w_1key_list;
@@ -318,7 +320,7 @@ update db15_w_1key_list set val = 'y';
 -- singleton set
 
 create foreign table db15_w_1key_set(key text)
-       server localredis
+       server localvalkey
        options (singleton_key 'w_1key_set', tabletype 'set', database '15');
 
 select * from db15_w_1key_set;
@@ -340,7 +342,7 @@ select * from db15_w_1key_set order by key;
 -- singleton zset with scores
 
 create foreign table db15_w_1key_zset(key text, priority numeric)
-       server localredis
+       server localvalkey
        options (singleton_key 'w_1key_zset', tabletype 'zset', database '15');
 
 select * from db15_w_1key_zset;
@@ -378,7 +380,7 @@ delete from db15_w_1key_zset;
 insert into db15_w_1key_zset values ('e',-5);
 
 create foreign table db15_w_1key_zsetx(key text)
-       server localredis
+       server localvalkey
        options (singleton_key 'w_1key_zset', tabletype 'zset', database '15');
 
 select * from db15_w_1key_zsetx;
@@ -396,7 +398,7 @@ select * from db15_w_1key_zsetx order by key;
 -- non-singleton scalar table no prefix no keyset
 
 create foreign table db15_w_scalar(key text, val text)
-       server localredis
+       server localvalkey
        options (database '15');
 
 select * from db15_w_scalar;
@@ -431,7 +433,7 @@ select * from db15_w_scalar;
 -- non-singleton scalar table keyprefix
 
 create foreign table db15_w_scalar_pfx(key text, val text)
-       server localredis
+       server localvalkey
        options (database '15', tablekeyprefix 'w_scalar_');
 
 select * from db15_w_scalar_pfx;
@@ -470,7 +472,7 @@ select * from db15_w_scalar_pfx order by key;
 -- non-singleton scalar table keyset
 
 create foreign table db15_w_scalar_kset(key text, val text)
-       server localredis
+       server localvalkey
        options (database '15', tablekeyset 'w_scalar_kset');
 
 select * from db15_w_scalar_kset order by key;
@@ -506,7 +508,7 @@ select * from db15_w_scalar_kset order by key;
 
 -- non-array case -- fails
 create foreign table db15_w_set_nonarr(key text, val text)
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'set');
 
 insert into db15_w_set_nonarr values ('nkseta','{b,c,d}'), ('nksetc','{d,e,f}'),('nksete','{f,g,h}');
@@ -514,7 +516,7 @@ insert into db15_w_set_nonarr values ('nkseta','{b,c,d}'), ('nksetc','{d,e,f}'),
 /*
 -- namespace too polluted for this case
 create foreign table db15_w_set(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'set');
 
 select * from db15_w_set;
@@ -536,7 +538,7 @@ select * from db15_w_set;
 -- non-singleton set table keyprefix
 
 create foreign table db15_w_set_pfx(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'set', tablekeyprefix 'w_set_');
 
 select * from db15_w_set_pfx;
@@ -576,7 +578,7 @@ select key, atsort(val) as val from db15_w_set_pfx order by key;
 -- non-singleton set table keyset
 
 create foreign table db15_w_set_kset(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'set', tablekeyset 'w_set_kset');
 
 select * from db15_w_set_kset;
@@ -611,7 +613,7 @@ select * from db15_w_set_kset;
 -- non-singleton list table keyprefix
 
 create foreign table db15_w_list_pfx(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'list', tablekeyprefix 'w_list_');
 
 select * from db15_w_list_pfx;
@@ -650,7 +652,7 @@ select * from db15_w_list_pfx;
 -- non-singleton list table keyset
 
 create foreign table db15_w_list_kset(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'list', tablekeyset 'w_list_kset');
 
 select * from db15_w_list_kset;
@@ -686,7 +688,7 @@ select * from db15_w_list_kset;
 -- non-singleton zset table keyprefix
 
 create foreign table db15_w_zset_pfx(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'zset', tablekeyprefix 'w_zset_');
 
 select * from db15_w_zset_pfx;
@@ -725,7 +727,7 @@ select * from db15_w_zset_pfx;
 -- non-singleton zset table keyset
 
 create foreign table db15_w_zset_kset(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'zset', tablekeyset 'w_zset_kset');
 
 select * from db15_w_zset_kset;
@@ -759,7 +761,7 @@ select * from db15_w_zset_kset;
 -- non-singleton hash table prefix
 
 create foreign table db15_w_hash_pfx(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'hash', tablekeyprefix 'w_hash_');
 
 select * from db15_w_hash_pfx;
@@ -804,7 +806,7 @@ select * from db15_w_hash_pfx;
 --non-singleton hash table keyset
 
 create foreign table db15_w_hash_kset(key text, val text[])
-       server localredis
+       server localvalkey
        options (database '15', tabletype 'hash', tablekeyset 'w_hash_kset');
 
 select * from db15_w_hash_kset;
@@ -841,7 +843,7 @@ select * from db15_w_hash_kset;
 
 -- now clean up for the cursor tests
 
-\! redis-cli < test/sql/redis_clean
+\! sh test/valkey_cli.sh clean
 
 -- cursor tests
 
@@ -849,14 +851,14 @@ create foreign table db15bigprefixscalar (
        key text not null,
        val text
 )
-server localredis
+server localvalkey
 options (database '15', tablekeyprefix 'w_scalar_');
 
 create foreign table db15bigkeysetscalar (
        key text not null,
        val text
 )
-server localredis
+server localvalkey
 options (database '15', tablekeyset 'w_kset');
 
 insert into db15
@@ -891,5 +893,5 @@ select count(*) from db15bigkeysetscalar;
 
 -- all done, so now blow everything in the db away again
 
-\! redis-cli < test/sql/redis_clean
+\! sh test/valkey_cli.sh clean
 

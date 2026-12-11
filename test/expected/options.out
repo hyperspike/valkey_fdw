@@ -1,0 +1,57 @@
+-- option validation, which needs no Valkey server
+create server bad foreign data wrapper valkey_fdw options (port 'abc');
+ERROR:  invalid value for option "port": "abc"
+create server bad foreign data wrapper valkey_fdw options (port '65536');
+ERROR:  invalid value for option "port": "65536"
+create server bad foreign data wrapper valkey_fdw options (cluster 'maybe');
+ERROR:  cluster requires a Boolean value
+create server bad foreign data wrapper valkey_fdw options (address 'a,b');
+ERROR:  multiple addresses require "cluster" to be enabled
+create server bad foreign data wrapper valkey_fdw options (tls_verify 'ca');
+ERROR:  option "tls_verify" requires "tls" to be enabled
+create server bad foreign data wrapper valkey_fdw options (tls 'true', tls_verify 'maybe');
+ERROR:  invalid tls_verify (maybe) - must be full, ca or none
+create server bad foreign data wrapper valkey_fdw options (tls 'true', tls_cert_file '/x');
+ERROR:  options "tls_cert_file" and "tls_key_file" must be set together
+create server bad foreign data wrapper valkey_fdw options (tls 'true', tls_key_file '/x');
+ERROR:  options "tls_cert_file" and "tls_key_file" must be set together
+create server good foreign data wrapper valkey_fdw
+       options (address 'a, b:7000,[::1]:7001', port '6380', cluster 'on', tls 'on',
+                tls_verify 'ca', tls_server_name 'valkey', tls_ca_file '/ca',
+                tls_ca_dir '/cas', tls_cert_file '/cert', tls_key_file '/key');
+-- can't leave the TLS options behind
+alter server good options (set tls 'off');
+ERROR:  option "tls_key_file" requires "tls" to be enabled
+create user mapping for public server good options (username 'u');
+ERROR:  option "username" requires "password" to be set
+create user mapping for public server good options (username 'u', password 'p');
+create foreign table bad (key text, val text) server good options (database '-1');
+ERROR:  invalid value for option "database": "-1"
+-- only one way of choosing keys
+create foreign table bad (key text) server good options (singleton_key 'a', tablekeyprefix 'b');
+ERROR:  conflicting options: singleton_key(a) and tablekeyprefix (b)
+create foreign table bad (key text) server good options (tablekeyprefix 'b', singleton_key 'a');
+ERROR:  conflicting options: tablekeyprefix(b) and singleton_key (a)
+create foreign table bad (key text) server good options (singleton_key 'a', tablekeyset 'c');
+ERROR:  conflicting options: singleton_key(a) and tablekeyset (c)
+create foreign table bad (key text) server good options (tablekeyset 'c', singleton_key 'a');
+ERROR:  conflicting options: tablekeyset(c) and singleton_key (a)
+-- only superusers can make the server read files
+create role regress_valkey_user;
+grant usage on foreign data wrapper valkey_fdw to regress_valkey_user;
+set role regress_valkey_user;
+create server bad foreign data wrapper valkey_fdw options (tls 'true', tls_ca_file '/ca');
+ERROR:  permission denied to set option "tls_ca_file"
+DETAIL:  Only superusers may set options that name files on the server.
+create server bad foreign data wrapper valkey_fdw
+       options (tls 'true', tls_cert_file '/cert', tls_key_file '/key');
+ERROR:  permission denied to set option "tls_cert_file"
+DETAIL:  Only superusers may set options that name files on the server.
+create server allowed foreign data wrapper valkey_fdw
+       options (tls 'true', tls_server_name 'valkey');
+reset role;
+drop server good cascade;
+NOTICE:  drop cascades to user mapping for public on server good
+drop server allowed;
+revoke usage on foreign data wrapper valkey_fdw from regress_valkey_user;
+drop role regress_valkey_user;

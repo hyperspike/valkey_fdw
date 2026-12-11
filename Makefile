@@ -21,14 +21,14 @@ OBJS = valkey_fdw.o
 EXTENSION = valkey_fdw
 DATA = valkey_fdw--1.0.sql
 
-REGRESS = valkey_fdw
+REGRESS = options valkey_fdw behaviour
 REGRESS_OPTS = --inputdir=test --outputdir=test \
       --load-extension=hstore \
 	  --load-extension=$(EXTENSION)
 
 EXTRA_CLEAN = sql/valkey_fdw.sql expected/valkey_fdw.out
 
-SHLIB_LINK += -lvalkey
+SHLIB_LINK += -lvalkey -lvalkey_tls -lssl -lcrypto
 
 USE_PGXS = 1
 

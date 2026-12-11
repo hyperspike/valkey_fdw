@@ -1,7 +1,7 @@
 {
    "name": "valkey_fdw",
    "abstract": "Valkey FDW for PostgreSQL 17.0+",
-   "description": "This extension implements a Foreign Data Wrapper for Valkey. It is supported on PostgreSQL 17.0 and above.",
+   "description": "This extension implements a Foreign Data Wrapper for Valkey. It is supported on PostgreSQL 17, 18 and 19, and works with clusters and TLS.",
    "version": "1.0.0",
    "maintainer": [
       "Dan Molik <dan@hyperspike.io>"
