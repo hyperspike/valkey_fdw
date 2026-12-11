@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -15,13 +16,14 @@ concurrency:
 
 jobs:
   test:
-    name: PostgreSQL ${{ matrix.postgres }}
-    runs-on: ubuntu-26.04
+    name: PostgreSQL ${{ matrix.postgres }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         postgres: [17, 18, 19]
+        arch: [amd64, arm64]
     env:
       PG_MAJOR: ${{ matrix.postgres }}
     steps:

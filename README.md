@@ -35,6 +35,11 @@ Alternatively, build an image based on the official PostgreSQL one:
 
     docker build --build-arg PG_MAJOR=18 -t postgres-valkey .
 
+Releases are also published as images, for amd64 and arm64. Use the pg17, pg18 or
+pg19 tag for the latest release, or one like 1.0.0-pg18 for a specific one:
+
+    docker pull ghcr.io/hyperspike/valkey_fdw:pg18
+
 Dave has tested the original on Mac OS X 10.6 only, and Andrew on Fedora and
 Suse. Other *nix's should also work.
 Neither of us have tested on Windows, but the code should be good on MinGW.
