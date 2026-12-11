@@ -1,0 +1,41 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [17, 18, 19]
+    env:
+      PG_MAJOR: ${{ matrix.postgres }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the regression tests
+        run: docker build --progress plain --build-arg PG_MAJOR="$PG_MAJOR" --target test .
+      - name: Build the image
+        run: docker build --progress plain --build-arg PG_MAJOR="$PG_MAJOR" -t valkey_fdw .
+      - name: Load the extension in the image
+        run: |
+          docker run -d --name pg -e POSTGRES_PASSWORD=test valkey_fdw
+          # over TCP, as the server used for initialization only has a socket
+          timeout 60 sh -c 'until docker exec pg pg_isready -q -h 127.0.0.1; do sleep 1; done'
+          docker exec pg psql -U postgres -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION valkey_fdw'
+      - name: Show the server log
+        if: failure()
+        run: docker logs pg || true
