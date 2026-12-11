@@ -11,10 +11,18 @@ status=0
 
 cleanup() {
 	pg_ctl -D "$work/pg" -m immediate stop >/dev/null 2>&1 || true
-	for pid in "$work"/*/valkey.pid; do
-		[ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null || true
-	done
-	rm -rf "$work"
+	local pids
+	pids=$(cat "$work"/*/valkey.pid 2>/dev/null) || true
+	if [ -n "$pids" ]; then
+		kill $pids 2>/dev/null || true
+		# they still write to their directories while shutting down
+		for _ in $(seq 50); do
+			kill -0 $pids 2>/dev/null || break
+			sleep 0.1
+		done
+	fi
+	# failing to tidy up says nothing about the tests
+	rm -rf "$work" || true
 }
 trap cleanup EXIT
 
