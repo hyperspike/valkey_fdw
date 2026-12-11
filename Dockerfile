@@ -1,39 +1,37 @@
-FROM alpine:3.21 AS builder
+# Build with --build-arg PG_MAJOR=17, 18 or 19.  The "test" target runs the
+# regression tests instead of producing an image to use.
+ARG PG_MAJOR=18
+ARG VALKEY_VERSION=9
 
-COPY valkey_fdw--1.0.sql /valkey-fdw/valkey_fdw--1.0.sql
-COPY Makefile /valkey-fdw/Makefile
-COPY valkey_fdw.c /valkey-fdw/valkey_fdw.c
-COPY valkey_fdw.control /valkey-fdw/valkey_fdw.control
-COPY META.json /valkey-fdw/META.json
+FROM valkey/valkey:${VALKEY_VERSION}-alpine AS valkey
 
-# Install required packages
-RUN apk add --no-cache \
-	curl \
-	git \
-	postgresql17-dev \
-	gcc \
-	musl-dev \
-	openssl-dev \
-	make \
-	clang18-dev \
-	&& git clone https://github.com/valkey-io/libvalkey.git \
-	&& cd libvalkey \
-	&& make PREFIX=/usr USE_TLS=1 \
-	&& make install \
-	&& make PREFIX=/usr DESTDIR=/home/valkey install \
-	&& cd /valkey-fdw \
-	&& make \
-	&& make DESTDIR=/home/valkey install
+FROM postgres:${PG_MAJOR}-alpine AS builder
 
-FROM postgres:17.2-alpine3.21
+ARG LIBVALKEY_VERSION=0.5.0
 
-COPY --from=builder /home/valkey/usr/lib/postgresql17/valkey_fdw.so /usr/lib/postgresql17/valkey_fdw.so
-COPY --from=builder /home/valkey/usr/lib/postgresql17/bitcode/valkey_fdw.index.bc /usr/lib/postgresql17/bitcode/valkey_fdw.index.bc
-COPY --from=builder /home/valkey/usr/lib/postgresql17/bitcode/valkey_fdw/valkey_fdw.bc /usr/lib/postgresql17/bitcode/valkey_fdw/valkey_fdw.bc
-COPY --from=builder /home/valkey/usr/share/postgresql17/extension/valkey_fdw.control /usr/share/postgresql17/extension/valkey_fdw.control
-COPY --from=builder /home/valkey/usr/share/postgresql17/extension/valkey_fdw--1.0.sql /usr/share/postgresql17/extension/valkey_fdw--1.0.sql
+RUN apk add --no-cache gcc git make musl-dev openssl-dev
 
-COPY --from=builder /home/valkey/usr/lib/libvalkey.so.0.1 /usr/lib/libvalkey.so.0.1
+RUN git clone --depth 1 --branch "${LIBVALKEY_VERSION}" https://github.com/valkey-io/libvalkey.git /libvalkey \
+	&& make -C /libvalkey PREFIX=/usr/local USE_TLS=1 install \
+	&& make -C /libvalkey PREFIX=/usr/local USE_TLS=1 DESTDIR=/stage install \
+	&& rm -rf /stage/usr/local/include /stage/usr/local/lib/pkgconfig /stage/usr/local/lib/*.a
 
-RUN ln -s /usr/lib/libvalkey.so.0.1 /usr/lib/libvalkey.so.0 \
-	&& ln -s /usr/lib/libvalkey.so.0.1 /usr/lib/libvalkey.so
+COPY Makefile META.json valkey_fdw.control valkey_fdw--1.0.sql valkey_fdw.c /valkey_fdw/
+
+# LLVM bitcode only helps to inline functions into queries, and we have none
+RUN make -C /valkey_fdw with_llvm=no COPT=-Werror \
+	&& make -C /valkey_fdw with_llvm=no install \
+	&& make -C /valkey_fdw with_llvm=no DESTDIR=/stage install
+
+FROM builder AS test
+
+RUN apk add --no-cache bash openssl
+COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli /usr/local/bin/
+COPY test /valkey_fdw/test
+RUN chown -R postgres /valkey_fdw
+USER postgres
+RUN /valkey_fdw/test/run.sh
+
+FROM postgres:${PG_MAJOR}-alpine
+
+COPY --from=builder /stage/ /

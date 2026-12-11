@@ -23,17 +23,22 @@
 #include "postgres.h"
 
 /* check that we are compiling for the right postgres version */
-#if PG_VERSION_NUM < 170000 || PG_VERSION_NUM >= 180000
-#error wrong Postgresql version this branch is only for 17.
+#if PG_VERSION_NUM < 170000 || PG_VERSION_NUM >= 200000
+#error wrong Postgresql version, valkey_fdw supports 17, 18 and 19.
 #endif
 
 
-#include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/time.h>
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include <valkey/valkey.h>
 #include <valkey/cluster.h>
+#include <valkey/tls.h>
 
 #include "funcapi.h"
 #include "access/reloptions.h"
@@ -45,8 +50,13 @@
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
+#if PG_VERSION_NUM >= 180000
+#include "commands/explain_format.h"
+#include "commands/explain_state.h"
+#endif
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
+#include "lib/qunique.h"
 #include "miscadmin.h"
 #include "mb/pg_wchar.h"
 #include "nodes/pathnodes.h"
@@ -88,6 +98,15 @@ static struct ValkeyFdwOption valid_options[] =
 	/* Connection options */
 	{"address", ForeignServerRelationId},
 	{"port", ForeignServerRelationId},
+	{"cluster", ForeignServerRelationId},
+	{"tls", ForeignServerRelationId},
+	{"tls_verify", ForeignServerRelationId},
+	{"tls_server_name", ForeignServerRelationId},
+	{"tls_ca_file", ForeignServerRelationId},
+	{"tls_ca_dir", ForeignServerRelationId},
+	{"tls_cert_file", ForeignServerRelationId},
+	{"tls_key_file", ForeignServerRelationId},
+	{"username", UserMappingRelationId},
 	{"password", UserMappingRelationId},
 	{"database", ForeignTableRelationId},
 
@@ -110,21 +129,28 @@ typedef enum
 	PG_VALKEY_ZSET_TABLE
 } valkey_table_type;
 
+/* How much of the server's certificate to check */
 typedef enum
 {
-	VALKEY = 0,
-	VALKEY_CLUSTER,
-	VALKEY_TLS,
-	VALKEY_TLS_CLUSTER,
-} valkey_protocol;
+	VALKEY_VERIFY_FULL = 0,		/* trusted CA, and issued to this host */
+	VALKEY_VERIFY_CA,			/* trusted CA */
+	VALKEY_VERIFY_NONE
+} valkey_tls_verify;
 
 typedef struct valkeyTableOptions
 {
 	char	   *address;
 	int			port;
+	bool		cluster;
+	bool		tls;
+	valkey_tls_verify tls_verify;
+	char	   *tls_server_name;
+	char	   *tls_ca_file;
+	char	   *tls_ca_dir;
+	char	   *tls_cert_file;
+	char	   *tls_key_file;
 	char	   *username;
 	char	   *password;
-	valkey_protocol protocol;
 	int			database;
 	char	   *keyprefix;
 	char	   *keyset;
@@ -132,14 +158,26 @@ typedef struct valkeyTableOptions
 	valkey_table_type table_type;
 } valkeyTableOptions;
 
-
+/*
+ * A connection to a standalone server or to a cluster, whichever is set.
+ *
+ * libvalkey allocates with malloc, so this registers a callback on the memory
+ * context it is created in to release everything if we error out.
+ */
+typedef struct ValkeyConn
+{
+	valkeyContext *context;
+	valkeyClusterContext *cc;
+	SSL_CTX    *ssl_ctx;
+	valkey_tls_verify tls_verify;
+	char	   *tls_server_name;
+	valkeyReply *scan_reply;	/* reply a scan is currently reading from */
+	MemoryContextCallback callback;
+} ValkeyConn;
 
 typedef struct
 {
 	char	   *svr_address;
-	int			svr_port;
-	char	   *svr_password;
-	int			svr_database;
 } ValkeyFdwPlanState;
 
 /*
@@ -148,50 +186,34 @@ typedef struct
 
 typedef struct ValkeyFdwExecutionState
 {
-	AttInMetadata        *attinmeta;
-	valkeyContext        *context;
-	valkeyClusterContext *cc;
-	valkeyReply          *reply;
-	long long             row;
+	AttInMetadata *attinmeta;
+	ValkeyConn *conn;
+	valkeyReply *rows;			/* array of rows or keys, part of scan_reply */
+	long long	row;			/* next element of rows, -1 if finished */
 
-	bool  cluster;
-	bool  tls;
-	bool  tls_verify;
-	char *tls_ca_file;
-	char *tls_ca;
-	char *tls_cert_file;
-	char *tls_cert;
-	char *tls_key_file;
-	char *tls_key;
-
-	char	   *address;
-	int			port;
-	char	   *password;
-	int			database;
 	char	   *keyprefix;
 	char	   *keyset;
 	char	   *qual_value;
 	char	   *singleton_key;
-
 	valkey_table_type table_type;
-	char	   *cursor_search_string;
-	char	   *cursor_id;
+
+	char		cursor[32];
+	bool		scan_done;		/* rows is the last batch */
+	List	   *nodes;			/* addresses of cluster nodes left to scan */
+
+	bool		list_first;		/* list all keys before returning any */
+	char	  **keys;			/* the keys, if so */
+	size_t		nkeys;
 
 	MemoryContext mctxt;
 } ValkeyFdwExecutionState;
 
 typedef struct ValkeyFdwModifyState
 {
-	valkeyContext        *context;
-	valkeyClusterContext *cc;
+	ValkeyConn *conn;
 
-	char	   *address;
-	int			port;
-	char	   *password;
-	int			database;
 	char	   *keyprefix;
 	char	   *keyset;
-	char	   *qual_value;
 	char	   *singleton_key;
 	Relation	rel;
 	valkey_table_type table_type;
@@ -203,8 +225,6 @@ typedef struct ValkeyFdwModifyState
 	FmgrInfo   *p_flinfo;
 } ValkeyFdwModifyState;
 
-/* initial cursor */
-#define ZERO "0"
 /* valkey default is 10 - let's fetch 1000 at a time */
 #define COUNT " COUNT 1000"
 
@@ -242,11 +262,6 @@ static inline TupleTableSlot *valkeyIterateForeignScanSingleton(ForeignScanState
 static void valkeyReScanForeignScan(ForeignScanState *node);
 static void valkeyEndForeignScan(ForeignScanState *node);
 
-static valkey_protocol valkeyGetProtocol(char *address);
-static char *valkeyGetAddress(char *url);
-static char *valkeyGetUsername(char *url);
-static char *valkeyGetPassword(char *url);
-
 static List *valkeyPlanForeignModify(PlannerInfo *root,
 					   ModifyTable *plan,
 					   Index resultRelation,
@@ -281,14 +296,26 @@ static TupleTableSlot *valkeyExecForeignUpdate(EState *estate,
  * Helper functions
  */
 static bool valkeyIsValidOption(const char *option, Oid context);
+static int	valkeyGetIntOption(DefElem *def, int min, int max);
+static valkey_tls_verify valkeyGetTLSVerify(DefElem *def);
 static void valkeyGetOptions(Oid foreigntableid, valkeyTableOptions *options);
 static void valkeyGetQual(Node *node, TupleDesc tupdesc, char **key,
 						 char **value, bool *pushdown);
 static char *process_valkey_array(valkeyReply *reply, valkey_table_type type);
-static void check_reply(valkeyReply *reply, valkeyContext *context,
-						int error_code, char *message, char *arg);
-static void check_cluster_reply(valkeyReply *reply, valkeyClusterContext *cc,
-						int error_code, char *message, char *arg);
+static void valkeyStartScan(ValkeyFdwExecutionState *festate);
+static void valkeyListKeys(ValkeyFdwExecutionState *festate);
+static void valkeyFetchKeys(ValkeyFdwExecutionState *festate);
+
+static void valkeyDisconnect(void *arg);
+static ValkeyConn *valkeyOpen(valkeyTableOptions *options);
+static const char *valkeyConnError(ValkeyConn *conn);
+static valkeyReply *valkeyExec(ValkeyConn *conn, const char *format,...);
+static valkeyReply *valkeyExecChecked(ValkeyConn *conn, const char *message,
+									  const char *arg, const char *format,...);
+static void check_reply(valkeyReply *reply, ValkeyConn *conn, int error_code,
+						const char *message, const char *arg);
+static long long valkeyCountKeys(ValkeyConn *conn, const char *keyset);
+static void valkeyRenameKey(ValkeyConn *conn, char *oldkey, char *newkey);
 
 /*
  * Name we will use for the junk attribute that holds the valkey key
@@ -345,6 +372,12 @@ valkey_fdw_validator(PG_FUNCTION_ARGS)
 	Oid			catalog = PG_GETARG_OID(1);
 	char	   *svr_address = NULL;
 	int			svr_port = 0;
+	bool		svr_cluster = false;
+	bool		svr_tls = false;
+	char	   *tls_option = NULL;
+	bool		tls_cert = false;
+	bool		tls_key = false;
+	char	   *svr_username = NULL;
 	char	   *svr_password = NULL;
 	int			svr_database = 0;
 	valkey_table_type tabletype = PG_VALKEY_SCALAR_TABLE;
@@ -409,9 +442,40 @@ valkey_fdw_validator(PG_FUNCTION_ARGS)
 								defGetString(def))
 						 ));
 
-			svr_port = atoi(defGetString(def));
+			svr_port = valkeyGetIntOption(def, 1, 65535);
 		}
-		if (strcmp(def->defname, "password") == 0)
+		else if (strcmp(def->defname, "cluster") == 0)
+			svr_cluster = defGetBoolean(def);
+		else if (strcmp(def->defname, "tls") == 0)
+			svr_tls = defGetBoolean(def);
+		else if (strncmp(def->defname, "tls_", 4) == 0)
+		{
+			tls_option = def->defname;
+
+			if (strcmp(def->defname, "tls_verify") == 0)
+				(void) valkeyGetTLSVerify(def);
+			else if (strcmp(def->defname, "tls_server_name") != 0)
+			{
+				/*
+				 * The others name files that are read with the privileges of
+				 * the operating system user running the server.
+				 */
+				if (!superuser())
+					ereport(ERROR,
+							(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+							 errmsg("permission denied to set option \"%s\"",
+									def->defname),
+							 errdetail("Only superusers may set options that name files on the server.")));
+
+				if (strcmp(def->defname, "tls_cert_file") == 0)
+					tls_cert = true;
+				else if (strcmp(def->defname, "tls_key_file") == 0)
+					tls_key = true;
+			}
+		}
+		else if (strcmp(def->defname, "username") == 0)
+			svr_username = defGetString(def);
+		else if (strcmp(def->defname, "password") == 0)
 		{
 			if (svr_password)
 				ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR),
@@ -429,9 +493,9 @@ valkey_fdw_validator(PG_FUNCTION_ARGS)
 								"(%s)", defGetString(def))
 						 ));
 
-			svr_database = atoi(defGetString(def));
+			svr_database = valkeyGetIntOption(def, 0, PG_INT32_MAX);
 		}
-		else if (strcmp(def->defname, "singleton_key ") == 0)
+		else if (strcmp(def->defname, "singleton_key") == 0)
 		{
 			if (tablekeyset)
 				ereport(ERROR,
@@ -531,7 +595,64 @@ valkey_fdw_validator(PG_FUNCTION_ARGS)
 		}
 	}
 
+	/* Now the checks that involve several options */
+	if (tls_option && !svr_tls)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("option \"%s\" requires \"tls\" to be enabled",
+						tls_option)));
+	if (tls_cert != tls_key)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("options \"tls_cert_file\" and \"tls_key_file\" must be set together")));
+	if (svr_address && strchr(svr_address, ',') && !svr_cluster)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("multiple addresses require \"cluster\" to be enabled")));
+	if (svr_username && !svr_password)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("option \"username\" requires \"password\" to be set")));
+
 	PG_RETURN_VOID();
+}
+
+static int
+valkeyGetIntOption(DefElem *def, int min, int max)
+{
+	char	   *value = defGetString(def);
+	char	   *end;
+	long		result;
+
+	errno = 0;
+	result = strtol(value, &end, 10);
+	if (errno != 0 || end == value || *end != '\0' ||
+		result < min || result > max)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+				 errmsg("invalid value for option \"%s\": \"%s\"",
+						def->defname, value)));
+
+	return (int) result;
+}
+
+static valkey_tls_verify
+valkeyGetTLSVerify(DefElem *def)
+{
+	char	   *value = defGetString(def);
+
+	if (strcmp(value, "full") == 0)
+		return VALKEY_VERIFY_FULL;
+	if (strcmp(value, "ca") == 0)
+		return VALKEY_VERIFY_CA;
+	if (strcmp(value, "none") == 0)
+		return VALKEY_VERIFY_NONE;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+			 errmsg("invalid tls_verify (%s) - must be full, ca or none",
+					value)));
+	return VALKEY_VERIFY_FULL;	/* keep compiler quiet */
 }
 
 
@@ -567,11 +688,14 @@ valkeyGetOptions(Oid foreigntableid, valkeyTableOptions *table_options)
 	UserMapping *mapping;
 	List	   *options;
 	ListCell   *lc;
-	char *url = NULL;
 
 #ifdef DEBUG
 	elog(NOTICE, "valkeyGetOptions");
 #endif
+
+	memset(table_options, 0, sizeof(*table_options));
+	table_options->address = "127.0.0.1";
+	table_options->port = 6379;
 
 	/*
 	 * Extract options from FDW objects. We only need to worry about server
@@ -592,14 +716,44 @@ valkeyGetOptions(Oid foreigntableid, valkeyTableOptions *table_options)
 	{
 		DefElem    *def = (DefElem *) lfirst(lc);
 
-		if (strcmp(def->defname, "url") == 0)
-		{
-			url = defGetString(def);
-			table_options->protocol = valkeyGetProtocol(url);
-			table_options->address = valkeyGetAddress(url);
-			table_options->username = valkeyGetUsername(url);
-			table_options->password = valkeyGetPassword(url);
-		}
+		if (strcmp(def->defname, "address") == 0)
+			table_options->address = defGetString(def);
+
+		if (strcmp(def->defname, "port") == 0)
+			table_options->port = valkeyGetIntOption(def, 1, 65535);
+
+		if (strcmp(def->defname, "cluster") == 0)
+			table_options->cluster = defGetBoolean(def);
+
+		if (strcmp(def->defname, "tls") == 0)
+			table_options->tls = defGetBoolean(def);
+
+		if (strcmp(def->defname, "tls_verify") == 0)
+			table_options->tls_verify = valkeyGetTLSVerify(def);
+
+		if (strcmp(def->defname, "tls_server_name") == 0)
+			table_options->tls_server_name = defGetString(def);
+
+		if (strcmp(def->defname, "tls_ca_file") == 0)
+			table_options->tls_ca_file = defGetString(def);
+
+		if (strcmp(def->defname, "tls_ca_dir") == 0)
+			table_options->tls_ca_dir = defGetString(def);
+
+		if (strcmp(def->defname, "tls_cert_file") == 0)
+			table_options->tls_cert_file = defGetString(def);
+
+		if (strcmp(def->defname, "tls_key_file") == 0)
+			table_options->tls_key_file = defGetString(def);
+
+		if (strcmp(def->defname, "username") == 0)
+			table_options->username = defGetString(def);
+
+		if (strcmp(def->defname, "password") == 0)
+			table_options->password = defGetString(def);
+
+		if (strcmp(def->defname, "database") == 0)
+			table_options->database = valkeyGetIntOption(def, 0, PG_INT32_MAX);
 
 		if (strcmp(def->defname, "tablekeyprefix") == 0)
 			table_options->keyprefix = defGetString(def);
@@ -625,117 +779,466 @@ valkeyGetOptions(Oid foreigntableid, valkeyTableOptions *table_options)
 			/* XXX detect error here */
 		}
 	}
-
-	/* Default values, if required */
-	if (!table_options->address)
-		table_options->address = "127.0.0.1";
-
-	if (!table_options->port)
-		table_options->port = 6379;
-
-	if (!table_options->database)
-		table_options->database = 0;
 }
 
 /*
- * get protocol from address
+ * Release everything a connection owns.  Safe to call more than once; it also
+ * runs as a memory context callback, so it must not throw.
  */
-static valkey_protocol valkeyGetProtocol(char *address)
+static void
+valkeyDisconnect(void *arg)
 {
-	valkey_protocol protocol = VALKEY; /* default */
-	char *colon = strchr(address, ':');
-	if (colon)
+	ValkeyConn *conn = (ValkeyConn *) arg;
+
+	if (conn->scan_reply)
+		freeReplyObject(conn->scan_reply);
+	conn->scan_reply = NULL;
+
+	if (conn->cc)
+		valkeyClusterFree(conn->cc);
+	conn->cc = NULL;
+
+	if (conn->context)
+		valkeyFree(conn->context);
+	conn->context = NULL;
+
+	/* must outlive the contexts above, whose sessions refer to it */
+	if (conn->ssl_ctx)
+		SSL_CTX_free(conn->ssl_ctx);
+	conn->ssl_ctx = NULL;
+}
+
+static const char *
+valkeyTLSError(void)
+{
+	unsigned long err = ERR_get_error();
+	const char *reason = err ? ERR_reason_error_string(err) : NULL;
+
+	return reason ? reason : "unknown TLS error";
+}
+
+/* Never prompt on the server's terminal for a private key passphrase. */
+static int
+valkeyNoPassphrase(char *buf, int size, int rwflag, void *userdata)
+{
+	return 0;
+}
+
+static void
+valkeySetupTLS(ValkeyConn *conn, valkeyTableOptions *options)
+{
+	ERR_clear_error();
+
+	conn->ssl_ctx = SSL_CTX_new(TLS_client_method());
+	if (!conn->ssl_ctx)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+				 errmsg("could not create TLS context: %s", valkeyTLSError())));
+
+	SSL_CTX_set_min_proto_version(conn->ssl_ctx, TLS1_2_VERSION);
+	SSL_CTX_set_default_passwd_cb(conn->ssl_ctx, valkeyNoPassphrase);
+	SSL_CTX_set_verify(conn->ssl_ctx,
+					   options->tls_verify == VALKEY_VERIFY_NONE ?
+					   SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
+
+	if (options->tls_ca_file || options->tls_ca_dir)
 	{
-		if (strncmp(address, "valkey", colon - address) == 0)
-			protocol = VALKEY;
-		else if (strncmp(address, "valkey+cluster", colon - address) == 0)
-			protocol = VALKEY_CLUSTER;
-		else if (strncmp(address, "valkey+tls", colon - address) == 0)
-			protocol = VALKEY_TLS;
-		else if (strncmp(address, "valkey+cluster+tls", colon - address) == 0)
-			protocol = VALKEY_TLS_CLUSTER;
-		else if (strncmp(address, "valkey+tls+cluster", colon - address) == 0)
-			protocol = VALKEY_TLS_CLUSTER;
-		else
+		if (SSL_CTX_load_verify_locations(conn->ssl_ctx, options->tls_ca_file,
+										  options->tls_ca_dir) != 1)
 			ereport(ERROR,
-					(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
-					 errmsg("invalid protocol in address: %s", address)
-					 ));
+					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+					 errmsg("could not load TLS CA certificates: %s",
+							valkeyTLSError())));
 	}
-	return protocol;
+	else if (SSL_CTX_set_default_verify_paths(conn->ssl_ctx) != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+				 errmsg("could not load system CA certificates: %s",
+						valkeyTLSError())));
+
+	if (options->tls_cert_file)
+	{
+		if (SSL_CTX_use_certificate_chain_file(conn->ssl_ctx,
+											   options->tls_cert_file) != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+					 errmsg("could not load TLS client certificate \"%s\": %s",
+							options->tls_cert_file, valkeyTLSError())));
+		if (SSL_CTX_use_PrivateKey_file(conn->ssl_ctx, options->tls_key_file,
+										SSL_FILETYPE_PEM) != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+					 errmsg("could not load TLS private key \"%s\": %s",
+							options->tls_key_file, valkeyTLSError())));
+	}
+
+	conn->tls_verify = options->tls_verify;
+	conn->tls_server_name = options->tls_server_name;
 }
 
 /*
- * get address from url
+ * Perform the TLS handshake on a freshly connected socket.
+ *
+ * libvalkey's own valkeyInitiateTLSWithContext() validates the certificate
+ * chain but never checks that the certificate belongs to the host we meant to
+ * reach, so we set up the SSL object ourselves.  In cluster mode libvalkey
+ * calls this for every node it connects or reconnects to, which is why it has
+ * the signature of tls_init_fn; "arg" is really our ValkeyConn.
+ *
+ * This is called from inside libvalkey, so it must report failure through the
+ * context and never ereport().
  */
-static char *valkeyGetAddress(char *url)
+static int
+valkeyStartTLS(valkeyContext *context, valkeyTLSContext *arg)
 {
-	char *colon = strchr(url, ':');
-	char *at = strchr(url, '@');
-	char *slash;
-	if (at)
+	ValkeyConn *conn = (ValkeyConn *) arg;
+	struct timeval handshake_timeout = {5, 0};
+	struct timeval no_timeout = {0, 0};
+	const char *name;
+	unsigned char addrbuf[sizeof(struct in6_addr)];
+	bool		is_ip;
+	bool		ok = true;
+	SSL		   *ssl;
+
+	if (context->err)
+		return VALKEY_ERR;
+
+	ERR_clear_error();
+
+	name = conn->tls_server_name ? conn->tls_server_name : context->tcp.host;
+	is_ip = inet_pton(AF_INET, name, addrbuf) == 1 ||
+		inet_pton(AF_INET6, name, addrbuf) == 1;
+
+	ssl = SSL_new(conn->ssl_ctx);
+	if (ssl && conn->tls_verify == VALKEY_VERIFY_FULL)
+		ok = is_ip ?
+			X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name) == 1 :
+			SSL_set1_host(ssl, name) == 1;
+	/* SNI must not carry an IP address */
+	if (ssl && ok && !is_ip)
+		ok = SSL_set_tlsext_host_name(ssl, name) == 1;
+
+	if (!ssl || !ok)
 	{
-		slash = strchr(pstrdup(at + 1), '/');
-		if (slash)
-			return pnstrdup(at + 1, slash - at - 1);
-		else
-			return pstrdup(at + 1);
+		context->err = VALKEY_ERR_OTHER;
+		snprintf(context->errstr, sizeof(context->errstr),
+				 "could not set up TLS session: %s", valkeyTLSError());
+		if (ssl)
+			SSL_free(ssl);
+		return VALKEY_ERR;
 	}
-	else
+
+	/*
+	 * A server that does not speak TLS may simply never answer, so bound the
+	 * handshake.  Ordinary commands are not subject to a timeout.
+	 */
+	valkeySetTimeout(context, handshake_timeout);
+
+	if (valkeyInitiateTLS(context, ssl) != VALKEY_OK)
 	{
-		if (colon)
+		long		verify = SSL_get_verify_result(ssl);
+
+		if (conn->tls_verify != VALKEY_VERIFY_NONE && verify != X509_V_OK)
+			snprintf(context->errstr, sizeof(context->errstr),
+					 "TLS certificate verification failed: %s",
+					 X509_verify_cert_error_string(verify));
+		SSL_free(ssl);
+		return VALKEY_ERR;
+	}
+
+	valkeySetTimeout(context, no_timeout);
+
+	return VALKEY_OK;
+}
+
+/*
+ * Turn the address option into the "host:port,host:port" list libvalkey
+ * wants, adding the default port to entries that lack one.  IPv6 addresses
+ * need brackets if they carry their own port.
+ */
+static char *
+valkeySeedNodes(const char *address, int port)
+{
+	StringInfoData buf;
+	char	   *copy = pstrdup(address);
+	char	   *save = NULL;
+	char	   *tok;
+
+	initStringInfo(&buf);
+	for (tok = strtok_r(copy, ", ", &save); tok; tok = strtok_r(NULL, ", ", &save))
+	{
+		char	   *colon = strchr(tok, ':');
+		char	   *close = tok[0] == '[' ? strchr(tok, ']') : NULL;
+
+		if (buf.len > 0)
+			appendStringInfoChar(&buf, ',');
+
+		if (close)
 		{
-			slash = strchr(colon + 3, '/');
-			if (slash)
-				return pnstrdup(colon + 3, slash - colon - 3);
+			*close = '\0';
+			if (close[1] == ':')
+				appendStringInfo(&buf, "%s:%s", tok + 1, close + 2);
 			else
-				return pstrdup(colon + 3);
+				appendStringInfo(&buf, "%s:%d", tok + 1, port);
 		}
+		else if (colon && strchr(colon + 1, ':') == NULL)
+			appendStringInfoString(&buf, tok);
 		else
+			appendStringInfo(&buf, "%s:%d", tok, port);
+	}
+
+	return buf.data;
+}
+
+/*
+ * Connect, authenticate and select the database.
+ *
+ * The connection lives no longer than the current memory context, so callers
+ * need not clean up before throwing an error.
+ */
+static ValkeyConn *
+valkeyOpen(valkeyTableOptions *options)
+{
+	ValkeyConn *conn = (ValkeyConn *) palloc0(sizeof(ValkeyConn));
+	struct timeval timeout = {1, 500000};
+
+	conn->callback.func = valkeyDisconnect;
+	conn->callback.arg = conn;
+	MemoryContextRegisterResetCallback(CurrentMemoryContext, &conn->callback);
+
+	if (options->tls)
+		valkeySetupTLS(conn, options);
+
+	if (options->cluster)
+	{
+		valkeyClusterOptions copts = {0};
+
+		/* libvalkey applies these to every node it connects to */
+		copts.initial_nodes = valkeySeedNodes(options->address, options->port);
+		copts.connect_timeout = &timeout;
+		copts.username = options->username;
+		copts.password = options->password;
+		copts.select_db = options->database;
+		if (options->tls)
 		{
-			slash = strchr(url, '/');
-			if (slash)
-				return pnstrdup(url, slash - url);
+			copts.tls = conn;
+			copts.tls_init_fn = valkeyStartTLS;
+		}
+
+		conn->cc = valkeyClusterConnectWithOptions(&copts);
+		if (!conn->cc || conn->cc->err)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+					 errmsg("failed to connect to Valkey cluster: %s",
+							valkeyConnError(conn))));
+	}
+	else
+	{
+		valkeyOptions opts = {0};
+
+		VALKEY_OPTIONS_SET_TCP(&opts, options->address, options->port);
+		opts.connect_timeout = &timeout;
+
+		conn->context = valkeyConnectWithOptions(&opts);
+		if (!conn->context || conn->context->err ||
+			(options->tls &&
+			 valkeyStartTLS(conn->context, (valkeyTLSContext *) conn) != VALKEY_OK))
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+					 errmsg("failed to connect to Valkey: %s",
+							valkeyConnError(conn))));
+
+		if (options->password)
+		{
+			valkeyReply *reply;
+
+			if (options->username)
+				reply = valkeyExec(conn, "AUTH %s %s",
+								   options->username, options->password);
 			else
-				return pstrdup(url);
+				reply = valkeyExec(conn, "AUTH %s", options->password);
+			check_reply(reply, conn, ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION,
+						"failed to authenticate to Valkey", NULL);
+			freeReplyObject(reply);
+		}
+
+		if (options->database != 0)
+		{
+			valkeyReply *reply = valkeyExec(conn, "SELECT %d", options->database);
+
+			check_reply(reply, conn, ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION,
+						"failed to select database", NULL);
+			freeReplyObject(reply);
 		}
 	}
+
+	return conn;
+}
+
+static const char *
+valkeyConnError(ValkeyConn *conn)
+{
+	const char *err = NULL;
+
+	if (conn->cc)
+		err = conn->cc->errstr;
+	else if (conn->context)
+		err = conn->context->errstr;
+
+	return err && *err ? err : "unknown error";
+}
+
+static valkeyReply *
+valkeyvExec(ValkeyConn *conn, const char *format, va_list ap)
+{
+	if (conn->cc)
+		return valkeyClustervCommand(conn->cc, format, ap);
+	return valkeyvCommand(conn->context, format, ap);
 }
 
 /*
- * Get username from url
+ * Run a command, returning the raw reply, or NULL if the connection failed.
+ * In cluster mode the command is routed by its first key, so it must have one.
  */
-static char *valkeyGetUsername(char *url)
+static valkeyReply *
+valkeyExec(ValkeyConn *conn, const char *format,...)
 {
-	char *colon = strchr(url, ':');
-	char *at = strchr(url, '@');
-	if (at)
-	{
-		if (colon)
-			return pnstrdup(url, colon - url);
-		else
-			return pstrdup(url);
-	}
-	else
-		return NULL;
+	valkeyReply *reply;
+	va_list		ap;
+
+	va_start(ap, format);
+	reply = valkeyvExec(conn, format, ap);
+	va_end(ap);
+
+	return reply;
 }
 
 /*
- * Get password from url
+ * As valkeyExec, but raise an error unless the command succeeded.  "message"
+ * describes the failure, and may contain one %s to be replaced by "arg".
  */
-static char *valkeyGetPassword(char *url)
+static valkeyReply *
+valkeyExecChecked(ValkeyConn *conn, const char *message, const char *arg,
+				  const char *format,...)
 {
-	char *colon = strchr(url, ':');
-	char *at = strchr(url, '@');
-	if (at)
+	valkeyReply *reply;
+	va_list		ap;
+
+	va_start(ap, format);
+	reply = valkeyvExec(conn, format, ap);
+	va_end(ap);
+
+	check_reply(reply, conn, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
+				message, arg);
+	return reply;
+}
+
+static void
+check_reply(valkeyReply *reply, ValkeyConn *conn, int error_code,
+			const char *message, const char *arg)
+{
+	char	   *err;
+
+	if (!reply)
+		err = pstrdup(valkeyConnError(conn));
+	else if (reply->type == VALKEY_REPLY_ERROR)
 	{
-		if (colon)
-			return pnstrdup(colon + 1, at - colon - 1);
-		else
-			return pnstrdup(url, at - url);
+		err = pstrdup(reply->str);
+		freeReplyObject(reply);
 	}
 	else
-		return NULL;
+		return;
+
+	ereport(ERROR,
+			(errcode(error_code),
+			 errmsg("%s: %s", arg ? psprintf(message, arg) : message, err)));
+}
+
+/*
+ * Number of keys in the keyset, or in the whole database.  A cluster has to be
+ * asked node by node, as each one only knows about its own keys.
+ */
+static long long
+valkeyCountKeys(ValkeyConn *conn, const char *keyset)
+{
+	valkeyReply *reply;
+	long long	count = 0;
+
+	if (keyset || !conn->cc)
+	{
+		if (keyset)
+			reply = valkeyExecChecked(conn, "failed to get the table size", NULL,
+									  "SCARD %s", keyset);
+		else
+			reply = valkeyExecChecked(conn, "failed to get the table size", NULL,
+									  "DBSIZE");
+		count = reply->integer;
+		freeReplyObject(reply);
+	}
+	else
+	{
+		valkeyClusterNodeIterator iter;
+		valkeyClusterNode *node;
+
+		valkeyClusterInitNodeIterator(&iter, conn->cc);
+		while ((node = valkeyClusterNodeNext(&iter)) != NULL)
+		{
+			reply = valkeyClusterCommandToNode(conn->cc, node, "DBSIZE");
+			check_reply(reply, conn, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
+						"failed to get the table size", NULL);
+			count += reply->integer;
+			freeReplyObject(reply);
+		}
+	}
+
+	return count;
+}
+
+/*
+ * Rename a key.  RENAME only works within one hash slot, so when the new name
+ * hashes elsewhere in a cluster we have to copy the value, keeping its expiry,
+ * and then delete the original.  That is not atomic: a failure between the two
+ * steps leaves both keys behind, which is preferable to leaving neither.
+ */
+static void
+valkeyRenameKey(ValkeyConn *conn, char *oldkey, char *newkey)
+{
+	const char *message = "failure renaming key %s";
+	valkeyReply *reply;
+	valkeyReply *dump;
+	long long	ttl;
+
+	if (!conn->cc ||
+		valkeyClusterGetSlotByKey(oldkey) == valkeyClusterGetSlotByKey(newkey))
+	{
+		freeReplyObject(valkeyExecChecked(conn, message, oldkey,
+										  "RENAME %s %s", oldkey, newkey));
+		return;
+	}
+
+	reply = valkeyExecChecked(conn, message, oldkey, "PTTL %s", oldkey);
+	ttl = reply->integer;
+	freeReplyObject(reply);
+
+	dump = valkeyExecChecked(conn, message, oldkey, "DUMP %s", oldkey);
+	if (dump->type != VALKEY_REPLY_STRING)
+	{
+		freeReplyObject(dump);
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+				 errmsg("failure renaming key %s: no such key", oldkey)));
+	}
+
+	/* no REPLACE, so this fails if someone else just created the new key */
+	reply = valkeyExec(conn, "RESTORE %s %lld %b", newkey,
+					   ttl > 0 ? ttl : 0LL, dump->str, dump->len);
+	freeReplyObject(dump);
+	check_reply(reply, conn, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
+				message, oldkey);
+	freeReplyObject(reply);
+
+	freeReplyObject(valkeyExecChecked(conn, message, oldkey,
+									  "DEL %s", oldkey));
 }
 
 static void
@@ -745,188 +1248,69 @@ valkeyGetForeignRelSize(PlannerInfo *root,
 {
 	ValkeyFdwPlanState *fdw_private;
 	valkeyTableOptions table_options;
-
-	valkeyContext        *context;
-	valkeyClusterContext *cc;
-	valkeyReply *reply;
-	struct timeval timeout = {1, 500000};
+	ValkeyConn *conn;
 
 #ifdef DEBUG
 	elog(NOTICE, "valkeyGetForeignRelSize");
 #endif
 
-	/*
-	 * Fetch options. Get everything so we don't need to re-fetch it later in
-	 * planning.
-	 */
 	fdw_private = (ValkeyFdwPlanState *) palloc(sizeof(ValkeyFdwPlanState));
 	baserel->fdw_private = (void *) fdw_private;
 
-	table_options.address = NULL;
-	table_options.port = 0;
-	table_options.password = NULL;
-	table_options.database = 0;
-	table_options.keyprefix = NULL;
-	table_options.keyset = NULL;
-	table_options.singleton_key = NULL;
-	table_options.table_type = PG_VALKEY_SCALAR_TABLE;
-
 	valkeyGetOptions(foreigntableid, &table_options);
 	fdw_private->svr_address = table_options.address;
-	fdw_private->svr_password = table_options.password;
-	fdw_private->svr_port = table_options.port;
-	fdw_private->svr_database = table_options.database;
 
-	/* Connect to the database */
-	if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
+	if (table_options.singleton_key &&
+		table_options.table_type == PG_VALKEY_SCALAR_TABLE)
 	{
-		cc = valkeyClusterConnectWithTimeout(table_options.address, timeout, VALKEYCLUSTER_FLAG_NULL);
-		if (cc->err)
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed to connect to Valkey Cluster: %s",
-							cc->errstr)
-					 ));
-	}
-	else
-	{
-		context = valkeyConnectWithTimeout(table_options.address,
-											table_options.port, timeout);
-		if (context->err)
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed to connect to Valkey: %s", context->errstr)
-					 ));
+		baserel->rows = 1;
+		return;
 	}
 
-	/* Authenticate */
-	if (table_options.password)
-	{
-		if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-			reply = valkeyClusterCommand(cc, "AUTH %s", table_options.password);
-		else
-			reply = valkeyCommand(context, "AUTH %s", table_options.password);
+	conn = valkeyOpen(&table_options);
 
-		if (!reply)
-		{
-			valkeyFree(context);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed to authenticate to valkey: %d",
-							context->err)));
-		}
-
-		freeReplyObject(reply);
-	}
-
-	/* Select the appropriate database */
-	if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-		reply = valkeyClusterCommand(cc, "SELECT %d", table_options.database);
-	else
-		reply = valkeyCommand(context, "SELECT %d", table_options.database);
-
-	if (!reply)
-	{
-		valkeyFree(context);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				 errmsg("failed to select database %d: %d",
-						table_options.database, context->err)
-				 ));
-	}
-
-	/* Execute a query to get the table size */
-#if 0
-
-	/*
-	 * KEYS is potentiallyexpensive, so this test is disabled and we use a
-	 * fairly dubious heuristic instead.
-	 */
-	if (table_options.keyprefix)
-	{
-		/* it's a pity there isn't an NKEYS command in Valkey */
-		int			len = strlen(table_options.keyprefix) + 2;
-		char	   *buff = palloc(len * sizeof(char));
-
-		snprintf(buff, len, "%s*", table_options.keyprefix);
-		reply = valkeyCommand(context, "KEYS %s", buff);
-	}
-	else
-#endif
 	if (table_options.singleton_key)
 	{
+		const char *command = NULL;
+		valkeyReply *reply;
+
 		switch (table_options.table_type)
 		{
-			case PG_VALKEY_SCALAR_TABLE:
-				baserel->rows = 1;
-				return;
 			case PG_VALKEY_HASH_TABLE:
-				if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-					reply = valkeyClusterCommand(cc, "HLEN %s", table_options.singleton_key);
-				else
-					reply = valkeyCommand(context, "HLEN %s", table_options.singleton_key);
+				command = "HLEN %s";
 				break;
 			case PG_VALKEY_LIST_TABLE:
-				if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-					reply = valkeyClusterCommand(cc, "LLEN %s", table_options.singleton_key);
-				else
-					reply = valkeyCommand(context, "LLEN %s", table_options.singleton_key);
+				command = "LLEN %s";
 				break;
 			case PG_VALKEY_SET_TABLE:
-				if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-					reply = valkeyClusterCommand(cc, "SCARD %s", table_options.singleton_key);
-				else
-					reply = valkeyCommand(context, "SCARD %s", table_options.singleton_key);
+				command = "SCARD %s";
 				break;
 			case PG_VALKEY_ZSET_TABLE:
-				if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-					reply = valkeyClusterCommand(cc, "ZCARD %s", table_options.singleton_key);
-				else
-					reply = valkeyCommand(context, "ZCARD %s", table_options.singleton_key);
+				command = "ZCARD %s";
 				break;
-			default:
-				;
+			case PG_VALKEY_SCALAR_TABLE:
+				Assert(false);	/* handled above */
+				break;
 		}
-	}
-	else if (table_options.keyset)
-	{
-		if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-			reply = valkeyClusterCommand(cc, "SCARD %s", table_options.keyset);
-		else
-			reply = valkeyCommand(context, "SCARD %s", table_options.keyset);
-	}
-	else
-	{
-		if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-			reply = valkeyClusterCommand(cc, "DBSIZE");
-		else
-			reply = valkeyCommand(context, "DBSIZE");
-	}
 
-	if (!reply)
-	{
-		valkeyFree(context);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				 errmsg("failed to get the database size: %d", context->err)
-				 ));
-	}
-
-#if 0
-	if (reply->type == VALKEY_REPLY_ARRAY)
-		baserel->rows = reply->elements;
-	else
-#endif
-	if (table_options.keyprefix)
-		baserel->rows = reply->integer / 20;
-	else
+		reply = valkeyExecChecked(conn, "failed to get the table size", NULL,
+								  command, table_options.singleton_key);
 		baserel->rows = reply->integer;
-
-	freeReplyObject(reply);
-	if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-		valkeyClusterFree(cc);
+		freeReplyObject(reply);
+	}
 	else
-		valkeyFree(context);
+	{
+		baserel->rows = valkeyCountKeys(conn, table_options.keyset);
+
+		/*
+		 * Counting the keys that match a prefix means visiting all of them,
+		 * so use a fairly dubious heuristic instead.
+		 */
+		if (table_options.keyprefix)
+			baserel->rows = (double) ((long long) baserel->rows / 20);
+	}
+
+	valkeyDisconnect(conn);
 }
 
 /*
@@ -964,6 +1348,9 @@ valkeyGetForeignPaths(PlannerInfo *root,
 			 create_foreignscan_path(root, baserel,
 									 NULL,      /* default pathtarget */
 									 baserel->rows,
+#if PG_VERSION_NUM >= 180000
+									 0,			/* no disabled nodes */
+#endif
 									 startup_cost,
 									 total_cost,
 									 NIL,		/* no pathkeys */
@@ -1016,9 +1403,8 @@ valkeyGetForeignPlan(PlannerInfo *root,
 static void
 valkeyExplainForeignScan(ForeignScanState *node, ExplainState *es)
 {
-	valkeyReply *reply;
-
 	ValkeyFdwExecutionState *festate = (ValkeyFdwExecutionState *) node->fdw_state;
+	long long	size;
 
 #ifdef DEBUG
 	elog(NOTICE, "valkeyExplainForeignScan");
@@ -1027,46 +1413,12 @@ valkeyExplainForeignScan(ForeignScanState *node, ExplainState *es)
 	if (!es->costs)
 		return;
 
-	/*
-	 * Execute a query to get the table size
-	 *
-	 * See above for more details.
-	 */
-
-	if (festate->keyset)
-	{
-		reply = valkeyCommand(festate->context, "SCARD %s", festate->keyset);
-	}
-	else
-	{
-		reply = valkeyCommand(festate->context, "DBSIZE");
-	}
-
-	if (!reply)
-	{
-		valkeyFree(festate->context);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-			errmsg("failed to get the table size: %d", festate->context->err)
-				 ));
-	}
-
-	if (reply->type == VALKEY_REPLY_ERROR)
-	{
-		char	   *err = pstrdup(reply->str);
-
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to get the table size: %s", err)
-				 ));
-	}
+	/* see valkeyGetForeignRelSize for the prefix heuristic */
+	size = valkeyCountKeys(festate->conn, festate->keyset);
 
 	ExplainPropertyInteger("Foreign Valkey Table Size", "b",
-						festate->keyprefix ? reply->integer / 20 :
-						reply->integer,
-						es);
-
-	freeReplyObject(reply);
+						   festate->keyprefix ? size / 20 : size,
+						   es);
 }
 
 /*
@@ -1077,136 +1429,98 @@ static void
 valkeyBeginForeignScan(ForeignScanState *node, int eflags)
 {
 	valkeyTableOptions table_options;
-	valkeyContext *context;
-	valkeyReply *reply;
 	char	   *qual_key = NULL;
 	char	   *qual_value = NULL;
 	bool		pushdown = false;
 	ValkeyFdwExecutionState *festate;
-	struct timeval timeout = {1, 500000};
+	ListCell   *lc;
 
 #ifdef DEBUG
 	elog(NOTICE, "BeginForeignScan");
 #endif
 
-	table_options.address = NULL;
-	table_options.port = 0;
-	table_options.password = NULL;
-	table_options.database = 0;
-	table_options.keyprefix = NULL;
-	table_options.keyset = NULL;
-	table_options.singleton_key = NULL;
-	table_options.table_type = PG_VALKEY_SCALAR_TABLE;
-
-
 	/* Fetch options  */
 	valkeyGetOptions(RelationGetRelid(node->ss.ss_currentRelation),
 					&table_options);
 
-	/* Connect to the server */
-	context = valkeyConnectWithTimeout(table_options.address,
-									  table_options.port, timeout);
-
-	if (context->err)
-	{
-		valkeyFree(context);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to connect to Valkey: %s", context->errstr)
-				 ));
-	}
-
-	/* Authenticate */
-	if (table_options.password)
-	{
-		reply = valkeyCommand(context, "AUTH %s", table_options.password);
-
-		if (!reply)
-		{
-			valkeyFree(context);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-			   errmsg("failed to authenticate to valkey: %s", context->errstr)
-					 ));
-		}
-
-		freeReplyObject(reply);
-	}
-
-	/* Select the appropriate database */
-	reply = valkeyCommand(context, "SELECT %d", table_options.database);
-
-	if (!reply)
-	{
-		valkeyFree(context);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to select database %d: %s",
-						table_options.database, context->errstr)
-				 ));
-	}
-
-	if (reply->type == VALKEY_REPLY_ERROR)
-	{
-		char	   *err = pstrdup(reply->str);
-
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to select database %d: %s",
-						table_options.database, err)
-				 ));
-	}
-
-	freeReplyObject(reply);
-
 	/* See if we've got a qual we can push down */
-	if (node->ss.ps.plan->qual)
+	foreach(lc, node->ss.ps.plan->qual)
 	{
-		ListCell   *lc;
-
-		foreach(lc, node->ss.ps.plan->qual)
-		{
-			/* Only the first qual can be pushed down to Valkey */
-			Expr  *state = lfirst(lc);
-
-			valkeyGetQual((Node *) state,
-						 node->ss.ss_currentRelation->rd_att,
-						 &qual_key, &qual_value, &pushdown);
-			if (pushdown)
-				break;
-		}
+		/* Only the first qual can be pushed down to Valkey */
+		valkeyGetQual((Node *) lfirst(lc),
+					  node->ss.ss_currentRelation->rd_att,
+					  &qual_key, &qual_value, &pushdown);
+		if (pushdown)
+			break;
 	}
 
 	/* Stash away the state info we have already */
-	festate = (ValkeyFdwExecutionState *) palloc(sizeof(ValkeyFdwExecutionState));
+	festate = (ValkeyFdwExecutionState *) palloc0(sizeof(ValkeyFdwExecutionState));
 	node->fdw_state = (void *) festate;
-	festate->context = context;
-	festate->reply = NULL;
-	festate->row = 0;
-	festate->address = table_options.address;
-	festate->port = table_options.port;
 	festate->keyprefix = table_options.keyprefix;
 	festate->keyset = table_options.keyset;
 	festate->singleton_key = table_options.singleton_key;
 	festate->table_type = table_options.table_type;
-	festate->cursor_id = NULL;
-	festate->cursor_search_string = NULL;
-
 	festate->qual_value = pushdown ? qual_value : NULL;
+	festate->mctxt = CurrentMemoryContext;
+	festate->conn = valkeyOpen(&table_options);
+
+	/*
+	 * If the statement can add keys, or rename them, then a scan that fetches
+	 * keys as it goes could come across its own results and process them
+	 * again.  That is all but certain in a cluster, where a renamed key often
+	 * moves to a node we have yet to scan.  So list all the keys up front,
+	 * which has to happen here as every scan in the statement is started
+	 * before any of it is executed.
+	 */
+	festate->list_first =
+		node->ss.ps.state->es_plannedstmt->hasModifyingCTE ||
+		(node->ss.ps.state->es_plannedstmt->commandType != CMD_SELECT &&
+		 node->ss.ps.state->es_plannedstmt->commandType != CMD_DELETE);
 
 	/* OK, we connected. If this is an EXPLAIN, bail out now */
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
 
-	/*
-	 * We're going to use the current scan-lived context to
-	 * store the pstrduped cusrsor id.
-	 */
-	festate->mctxt = CurrentMemoryContext;
+	festate->attinmeta =
+		TupleDescGetAttInMetadata(node->ss.ss_currentRelation->rd_att);
 
-	/* Execute the query */
+	valkeyStartScan(festate);
+}
+
+/* Keep a reply for as long as the scan needs it, releasing the previous one */
+static void
+valkeyHoldReply(ValkeyFdwExecutionState *festate, valkeyReply *reply)
+{
+	if (festate->conn->scan_reply)
+		freeReplyObject(festate->conn->scan_reply);
+	festate->conn->scan_reply = reply;
+}
+
+/*
+ * Position the scan before its first row.  Used both to begin and to restart a
+ * scan.
+ */
+static void
+valkeyStartScan(ValkeyFdwExecutionState *festate)
+{
+	ValkeyConn *conn = festate->conn;
+	const char *message = "failed to list keys";
+	valkeyReply *reply = NULL;
+
+	festate->row = 0;
+
+	/* When restarting, don't look again at what we may have modified */
+	if (festate->list_first && (festate->keys || festate->rows))
+		return;
+
+	festate->rows = NULL;
+	valkeyHoldReply(festate, NULL);
+
 	if (festate->singleton_key)
 	{
+		char	   *key = festate->singleton_key;
+
 		/*
 		 * We're not using cursors for now for singleton key tables. The
 		 * theory is that we don't expect them to be so large in normal use
@@ -1215,32 +1529,35 @@ valkeyBeginForeignScan(ForeignScanState *node, int eflags)
 		 * like scannoing the whole Valkey database could.
 		 */
 
-		switch (table_options.table_type)
+		switch (festate->table_type)
 		{
 			case PG_VALKEY_SCALAR_TABLE:
-				reply = valkeyCommand(context, "GET %s", festate->singleton_key);
+				reply = valkeyExecChecked(conn, message, NULL, "GET %s", key);
 				break;
 			case PG_VALKEY_HASH_TABLE:
 				/* the singleton case where a qual pushdown makes most sense */
-				if (qual_value && pushdown)
-					reply = valkeyCommand(context, "HGET %s %s", festate->singleton_key, qual_value);
+				if (festate->qual_value)
+					reply = valkeyExecChecked(conn, message, NULL, "HGET %s %s",
+											  key, festate->qual_value);
 				else
-					reply = valkeyCommand(context, "HGETALL %s", festate->singleton_key);
+					reply = valkeyExecChecked(conn, message, NULL, "HGETALL %s", key);
 				break;
 			case PG_VALKEY_LIST_TABLE:
-				reply = valkeyCommand(context, "LRANGE %s 0 -1", table_options.singleton_key);
+				reply = valkeyExecChecked(conn, message, NULL, "LRANGE %s 0 -1", key);
 				break;
 			case PG_VALKEY_SET_TABLE:
-				reply = valkeyCommand(context, "SMEMBERS %s", table_options.singleton_key);
+				reply = valkeyExecChecked(conn, message, NULL, "SMEMBERS %s", key);
 				break;
 			case PG_VALKEY_ZSET_TABLE:
-				reply = valkeyCommand(context, "ZRANGEBYSCORE %s -inf inf WITHSCORES", table_options.singleton_key);
+				reply = valkeyExecChecked(conn, message, NULL,
+										  "ZRANGEBYSCORE %s -inf inf WITHSCORES", key);
 				break;
-			default:
-				;
 		}
+
+		valkeyHoldReply(festate, reply);
+		festate->rows = reply;
 	}
-	else if (qual_value && pushdown)
+	else if (festate->qual_value)
 	{
 		/*
 		 * if we have a qual, make sure it's a member of the keyset or has the
@@ -1250,37 +1567,15 @@ valkeyBeginForeignScan(ForeignScanState *node, int eflags)
 		 */
 		if (festate->keyset)
 		{
-			valkeyReply *sreply;
-
-			sreply = valkeyCommand(context, "SISMEMBER %s %s",
-								  festate->keyset, qual_value);
-			if (!sreply)
-			{
-				valkeyFree(festate->context);
-				ereport(ERROR,
-						(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-						 errmsg("failed to list keys: %s", context->errstr)
-						 ));
-			}
-			if (sreply->type == VALKEY_REPLY_ERROR)
-			{
-				char	   *err = pstrdup(sreply->str);
-
-				freeReplyObject(sreply);
-				ereport(ERROR,
-						(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-						 errmsg("failed to list keys: %s", err)
-						 ));
-
-			}
-
-			if (sreply->integer != 1)
+			reply = valkeyExecChecked(conn, message, NULL, "SISMEMBER %s %s",
+									  festate->keyset, festate->qual_value);
+			if (reply->integer != 1)
 				festate->row = -1;
-
+			freeReplyObject(reply);
 		}
 		else if (festate->keyprefix)
 		{
-			if (strncmp(qual_value, festate->keyprefix,
+			if (strncmp(festate->qual_value, festate->keyprefix,
 						strlen(festate->keyprefix)) != 0)
 				festate->row = -1;
 		}
@@ -1290,82 +1585,162 @@ valkeyBeginForeignScan(ForeignScanState *node, int eflags)
 		 * exists. We do this check in adddition to the keyset/keyprefix
 		 * checks, is any, so we know the item is really there.
 		 */
-
-		reply = valkeyCommand(context, "EXISTS %s", qual_value);
+		reply = valkeyExecChecked(conn, message, NULL, "EXISTS %s",
+								  festate->qual_value);
 		if (reply->integer == 0)
 			festate->row = -1;
-
+		freeReplyObject(reply);
 	}
 	else
 	{
-		/* no qual - do a cursor scan */
-		if (festate->keyset)
+		/* no qual - do a cursor scan, which valkeyFetchKeys will start */
+		strlcpy(festate->cursor, "0", sizeof(festate->cursor));
+		festate->scan_done = false;
+		festate->nodes = NIL;
+
+		/*
+		 * SCAN only covers the node it is sent to, so we have to visit each
+		 * primary in turn.  Remember them by address, because libvalkey frees
+		 * its node structures whenever it refreshes the slot map.  (A keyset
+		 * is a single key, so SSCAN is routed like any other command.)
+		 */
+		if (conn->cc && !festate->keyset)
 		{
-			festate->cursor_search_string = "SSCAN %s %s" COUNT;
-			reply = valkeyCommand(context, festate->cursor_search_string,
-								 festate->keyset, ZERO);
+			MemoryContext oldcontext = MemoryContextSwitchTo(festate->mctxt);
+			valkeyClusterNodeIterator iter;
+			valkeyClusterNode *node;
+
+			valkeyClusterInitNodeIterator(&iter, conn->cc);
+			while ((node = valkeyClusterNodeNext(&iter)) != NULL)
+				festate->nodes = lappend(festate->nodes, pstrdup(node->addr));
+			MemoryContextSwitchTo(oldcontext);
 		}
-		else if (festate->keyprefix)
+
+		if (festate->list_first)
+			valkeyListKeys(festate);
+	}
+}
+
+static int
+valkeyCompareKeys(const void *a, const void *b)
+{
+	return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+/*
+ * Run the whole key scan, leaving the keys in festate->keys.  As SCAN may
+ * return a key more than once, also make sure that we only process it once.
+ */
+static void
+valkeyListKeys(ValkeyFdwExecutionState *festate)
+{
+	MemoryContext oldcontext = MemoryContextSwitchTo(festate->mctxt);
+	size_t		size = 1024;
+
+	festate->keys = (char **) palloc(size * sizeof(char *));
+	festate->nkeys = 0;
+
+	while (!festate->scan_done)
+	{
+		CHECK_FOR_INTERRUPTS();
+		valkeyFetchKeys(festate);
+
+		while (festate->nkeys + festate->rows->elements > size)
 		{
-			festate->cursor_search_string = "SCAN %s MATCH %s*" COUNT;
-			reply = valkeyCommand(context, festate->cursor_search_string,
-								 ZERO, festate->keyprefix);
+			size *= 2;
+			festate->keys = (char **) repalloc_huge(festate->keys,
+													size * sizeof(char *));
 		}
-		else
-		{
-			festate->cursor_search_string = "SCAN %s" COUNT;
-			reply = valkeyCommand(context, festate->cursor_search_string, ZERO);
-		}
+		for (size_t i = 0; i < festate->rows->elements; i++)
+			festate->keys[festate->nkeys++] =
+				pstrdup(festate->rows->element[i]->str);
 	}
 
-	if (!reply)
+	festate->rows = NULL;
+	valkeyHoldReply(festate, NULL);
+
+	qsort(festate->keys, festate->nkeys, sizeof(char *), valkeyCompareKeys);
+	festate->nkeys = qunique(festate->keys, festate->nkeys, sizeof(char *),
+							 valkeyCompareKeys);
+
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Run SCAN on the cluster node we are currently working through.
+ */
+static valkeyReply *
+valkeyScanNode(ValkeyFdwExecutionState *festate)
+{
+	valkeyClusterContext *cc = festate->conn->cc;
+	const char *addr = (const char *) linitial(festate->nodes);
+	valkeyClusterNodeIterator iter;
+	valkeyClusterNode *node;
+
+	valkeyClusterInitNodeIterator(&iter, cc);
+	while ((node = valkeyClusterNodeNext(&iter)) != NULL)
 	{
-		valkeyFree(festate->context);
+		if (strcmp(node->addr, addr) != 0)
+			continue;
+
+		if (festate->keyprefix)
+			return valkeyClusterCommandToNode(cc, node, "SCAN %s MATCH %s*" COUNT,
+											  festate->cursor, festate->keyprefix);
+		return valkeyClusterCommandToNode(cc, node, "SCAN %s" COUNT,
+										  festate->cursor);
+	}
+
+	/* Carrying on would silently leave out that node's keys */
+	ereport(ERROR,
+			(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+			 errmsg("Valkey cluster topology changed during scan"),
+			 errdetail("Node %s is no longer a primary.", addr),
+			 errhint("Retry the query.")));
+	return NULL;				/* keep compiler quiet */
+}
+
+/*
+ * Fetch the next batch of keys into festate->rows.  The batch may well be
+ * empty even though there are more to come.
+ */
+static void
+valkeyFetchKeys(ValkeyFdwExecutionState *festate)
+{
+	ValkeyConn *conn = festate->conn;
+	valkeyReply *reply;
+
+	if (festate->keyset)
+		reply = valkeyExec(conn, "SSCAN %s %s" COUNT,
+						   festate->keyset, festate->cursor);
+	else if (festate->nodes != NIL)
+		reply = valkeyScanNode(festate);
+	else if (festate->keyprefix)
+		reply = valkeyExec(conn, "SCAN %s MATCH %s*" COUNT,
+						   festate->cursor, festate->keyprefix);
+	else
+		reply = valkeyExec(conn, "SCAN %s" COUNT, festate->cursor);
+
+	check_reply(reply, conn, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
+				"failed to list keys", NULL);
+	valkeyHoldReply(festate, reply);
+
+	if (reply->type != VALKEY_REPLY_ARRAY || reply->elements != 2 ||
+		reply->element[0]->type != VALKEY_REPLY_STRING ||
+		reply->element[1]->type != VALKEY_REPLY_ARRAY)
 		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				 errmsg("failed to list keys: %s", context->errstr)
-				 ));
-	}
-	else if (reply->type == VALKEY_REPLY_ERROR)
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
+				 errmsg("unexpected reply to key scan")));
+
+	strlcpy(festate->cursor, reply->element[0]->str, sizeof(festate->cursor));
+	festate->rows = reply->element[1];
+	festate->row = 0;
+
+	/* a zero cursor means this node, or the only server, is exhausted */
+	if (strcmp(festate->cursor, "0") == 0)
 	{
-		char	   *err = pstrdup(reply->str);
-
-		freeReplyObject(reply);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed somehow: %s", err)
-				 ));
-	}
-
-	/* Store the additional state info */
-	festate->attinmeta =
-		TupleDescGetAttInMetadata(node->ss.ss_currentRelation->rd_att);
-
-	if (festate->singleton_key)
-	{
-		festate->reply = reply;
-	}
-	else if (festate->row > -1 && festate->qual_value == NULL)
-	{
-		valkeyReply *cursor = reply->element[0];
-
-		if (cursor->type == VALKEY_REPLY_STRING)
-		{
-			if (cursor->len == 1 && cursor->str[0] == '0')
-				festate->cursor_id = NULL;
-			else
-				festate->cursor_id = pstrdup(cursor->str);
-		}
-		else
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("wrong reply type %d", cursor->type)
-					 ));
-		}
-
-		/* for cursors, this is the list of elements */
-		festate->reply = reply->element[1];
+		if (festate->nodes != NIL)
+			festate->nodes = list_delete_first(festate->nodes);
+		festate->scan_done = (festate->nodes == NIL);
 	}
 }
 
@@ -1392,13 +1767,6 @@ valkeyIterateForeignScan(ForeignScanState *node)
 static inline TupleTableSlot *
 valkeyIterateForeignScanMulti(ForeignScanState *node)
 {
-	bool		found;
-	valkeyReply *reply = 0;
-	char	   *key;
-	char	   *data = 0;
-	char	  **values;
-	HeapTuple	tuple;
-
 	ValkeyFdwExecutionState *festate = (ValkeyFdwExecutionState *) node->fdw_state;
 	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
 
@@ -1409,192 +1777,95 @@ valkeyIterateForeignScanMulti(ForeignScanState *node)
 	/* Cleanup */
 	ExecClearTuple(slot);
 
-	/* Get the next record, and set found */
-	found = false;
-
-	/*
-	 * If we're out of rows on the cursor, fetch the next set. Keep going
-	 * until we get a result back that actually has some rows.
-	 */
-	while (festate->cursor_id != NULL &&
-		   festate->row >= festate->reply->elements)
-	{
-		valkeyReply *creply;
-		valkeyReply *cursor;
-
-		Assert(festate->qual_value == NULL);
-
-		if (festate->keyset)
-		{
-			creply = valkeyCommand(festate->context,
-								  festate->cursor_search_string,
-								  festate->keyset, festate->cursor_id);
-		}
-		else if (festate->keyprefix)
-		{
-			creply = valkeyCommand(festate->context,
-								  festate->cursor_search_string,
-								  festate->cursor_id, festate->keyprefix);
-		}
-		else
-		{
-			creply = valkeyCommand(festate->context,
-								  festate->cursor_search_string,
-								  festate->cursor_id);
-		}
-
-		if (!creply)
-		{
-			valkeyFree(festate->context);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-					 errmsg("failed to list keys: %s",
-							festate->context->errstr)
-					 ));
-		}
-		else if (creply->type == VALKEY_REPLY_ERROR)
-		{
-			char	   *err = pstrdup(creply->str);
-
-			freeReplyObject(creply);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed somehow: %s", err)
-					 ));
-		}
-
-		cursor = creply->element[0];
-
-		if (cursor->type == VALKEY_REPLY_STRING)
-		{
-
-			MemoryContext oldcontext;
-			oldcontext = MemoryContextSwitchTo(festate->mctxt);
-			pfree(festate->cursor_id);
-			if (cursor->len == 1 && cursor->str[0] == '0')
-				festate->cursor_id = NULL;
-			else
-				festate->cursor_id = pstrdup(cursor->str);
-			MemoryContextSwitchTo(oldcontext);
-		}
-		else
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("wrong reply type %d", cursor->type)
-					 ));
-		}
-
-		festate->reply = creply->element[1];
-		festate->row = 0;
-	}
-
 	/*
 	 * -1 means we failed the qual test, so there are no rows or we've already
 	 * processed the qual
 	 */
-
-	if (festate->row > -1 &&
-		(festate->qual_value != NULL ||
-		 (festate->row < festate->reply->elements)))
+	while (festate->row > -1)
 	{
-		/*
-		 * Get the row, check the result type, and handle accordingly. If it's
-		 * nil, we go ahead and get the next row.
-		 */
-		do
+		valkeyReply *reply;
+		const char *command = NULL;
+		char	   *values[2];
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (festate->qual_value != NULL)
 		{
-
-			key = festate->qual_value != NULL ?
-				festate->qual_value :
-				festate->reply->element[festate->row]->str;
-			switch (festate->table_type)
-			{
-				case PG_VALKEY_HASH_TABLE:
-					reply = valkeyCommand(festate->context,
-										 "HGETALL %s", key);
-					break;
-				case PG_VALKEY_LIST_TABLE:
-					reply = valkeyCommand(festate->context,
-										 "LRANGE %s 0 -1", key);
-					break;
-				case PG_VALKEY_SET_TABLE:
-					reply = valkeyCommand(festate->context,
-										 "SMEMBERS %s", key);
-					break;
-				case PG_VALKEY_ZSET_TABLE:
-					reply = valkeyCommand(festate->context,
-										 "ZRANGE %s 0 -1", key);
-					break;
-				case PG_VALKEY_SCALAR_TABLE:
-				default:
-					reply = valkeyCommand(festate->context,
-										 "GET %s", key);
-			}
-
-			if (!reply)
-			{
-				freeReplyObject(festate->reply);
-				valkeyFree(festate->context);
-				ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
-						 errmsg("failed to get the value for key \"%s\": %s",
-								key, festate->context->errstr)
-								));
-			}
-
-			festate->row++;
-
-		} while ((reply->type == VALKEY_REPLY_NIL ||
-				  reply->type == VALKEY_REPLY_STATUS ||
-				  reply->type == VALKEY_REPLY_ERROR) &&
-				 festate->qual_value == NULL &&
-				 festate->row < festate->reply->elements);
-
-		if (festate->qual_value != NULL || festate->row <= festate->reply->elements)
+			values[0] = festate->qual_value;
+			/* make sure we don't try to process the qual row twice */
+			festate->row = -1;
+		}
+		else if (festate->keys)
+		{
+			if (festate->row >= (long long) festate->nkeys)
+				return slot;
+			values[0] = festate->keys[festate->row++];
+		}
+		else
 		{
 			/*
-			 * Now, deal with the different data types we might have got from
-			 * Valkey.
+			 * If we're out of rows on the cursor, fetch the next set. Keep
+			 * going until we get a result back that actually has some rows.
 			 */
-
-			switch (reply->type)
+			while (festate->rows == NULL ||
+				   festate->row >= (long long) festate->rows->elements)
 			{
-				case VALKEY_REPLY_INTEGER:
-					data = (char *) palloc(sizeof(char) * 64);
-					snprintf(data, 64, "%lld", reply->integer);
-					found = true;
-					break;
-
-				case VALKEY_REPLY_STRING:
-					data = reply->str;
-					found = true;
-					break;
-
-				case VALKEY_REPLY_ARRAY:
-					data = process_valkey_array(reply, festate->table_type);
-					found = true;
-					break;
+				if (festate->scan_done)
+					return slot;
+				CHECK_FOR_INTERRUPTS();
+				valkeyFetchKeys(festate);
 			}
+			values[0] = festate->rows->element[festate->row++]->str;
 		}
 
-		/* make sure we don't try to process the qual row twice */
-		if (festate->qual_value != NULL)
-			festate->row = -1;
-	}
+		switch (festate->table_type)
+		{
+			case PG_VALKEY_HASH_TABLE:
+				command = "HGETALL %s";
+				break;
+			case PG_VALKEY_LIST_TABLE:
+				command = "LRANGE %s 0 -1";
+				break;
+			case PG_VALKEY_SET_TABLE:
+				command = "SMEMBERS %s";
+				break;
+			case PG_VALKEY_ZSET_TABLE:
+				command = "ZRANGE %s 0 -1";
+				break;
+			case PG_VALKEY_SCALAR_TABLE:
+				command = "GET %s";
+				break;
+		}
 
-	/* Build the tuple */
-	if (found)
-	{
-		values = (char **) palloc(sizeof(char *) * 2);
-		values[0] = key;
-		values[1] = data;
-		tuple = BuildTupleFromCStrings(festate->attinmeta, values);
-		ExecStoreHeapTuple(tuple, slot, false);
-	}
+		reply = valkeyExec(festate->conn, command, values[0]);
 
-	/* Cleanup */
-	if (reply)
+		/*
+		 * A key of some other type just isn't part of this table, and nor is
+		 * one that has disappeared since we listed it.  Any other error, such
+		 * as part of a cluster being down, must not look like a missing row.
+		 */
+		if (!reply || (reply->type == VALKEY_REPLY_ERROR &&
+					   strncmp(reply->str, "WRONGTYPE", 9) != 0))
+			check_reply(reply, festate->conn, ERRCODE_FDW_UNABLE_TO_CREATE_REPLY,
+						"failed to get the value for key \"%s\"", values[0]);
+
+		values[1] = NULL;
+		if (reply->type == VALKEY_REPLY_INTEGER)
+			values[1] = psprintf("%lld", reply->integer);
+		else if (reply->type == VALKEY_REPLY_STRING)
+			values[1] = reply->str;
+		else if (reply->type == VALKEY_REPLY_ARRAY)
+			values[1] = process_valkey_array(reply, festate->table_type);
+
+		if (values[1])
+			ExecStoreHeapTuple(BuildTupleFromCStrings(festate->attinmeta, values),
+							   slot, false);
+
 		freeReplyObject(reply);
+
+		if (!TupIsNull(slot))
+			break;
+	}
 
 	return slot;
 }
@@ -1627,22 +1898,20 @@ valkeyIterateForeignScanSingleton(ForeignScanState *node)
 	if (festate->table_type == PG_VALKEY_SCALAR_TABLE)
 	{
 		festate->row = -1;		/* just one row for a scalar */
-		switch (festate->reply->type)
+		switch (festate->rows->type)
 		{
 			case VALKEY_REPLY_INTEGER:
 				key = (char *) palloc(sizeof(char) * 64);
-				snprintf(key, 64, "%lld", festate->reply->integer);
+				snprintf(key, 64, "%lld", festate->rows->integer);
 				found = true;
 				break;
 
 			case VALKEY_REPLY_STRING:
-				key = festate->reply->str;
+				key = festate->rows->str;
 				found = true;
 				break;
 
 			case VALKEY_REPLY_ARRAY:
-				freeReplyObject(festate->reply);
-				valkeyFree(festate->context);
 				ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 				errmsg("not expecting an array for a singleton scalar table")
 								));
@@ -1653,44 +1922,42 @@ valkeyIterateForeignScanSingleton(ForeignScanState *node)
 	{
 		festate->row = -1;		/* just one row for qual'd search in a hash */
 		key = festate->qual_value;
-		switch (festate->reply->type)
+		switch (festate->rows->type)
 		{
 			case VALKEY_REPLY_INTEGER:
 				data = (char *) palloc(sizeof(char) * 64);
-				snprintf(data, 64, "%lld", festate->reply->integer);
+				snprintf(data, 64, "%lld", festate->rows->integer);
 				found = true;
 				break;
 
 			case VALKEY_REPLY_STRING:
-				data = festate->reply->str;
+				data = festate->rows->str;
 				found = true;
 				break;
 
 			case VALKEY_REPLY_ARRAY:
-				freeReplyObject(festate->reply);
-				valkeyFree(festate->context);
 				ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 								errmsg("not expecting an array for a single hash property: %s", festate->qual_value)
 								));
 				break;
 		}
 	}
-	else if (festate->row < festate->reply->elements)
+	else if (festate->row < (long long) festate->rows->elements)
 	{
 		/* everything else comes in as an array reply type */
 		found = true;
-		key = festate->reply->element[festate->row]->str;
+		key = festate->rows->element[festate->row]->str;
 		festate->row++;
 		if (festate->table_type == PG_VALKEY_HASH_TABLE ||
 			festate->table_type == PG_VALKEY_ZSET_TABLE)
 		{
-			valkeyReply *dreply = festate->reply->element[festate->row];
+			valkeyReply *dreply = festate->rows->element[festate->row];
 
 			switch (dreply->type)
 			{
 				case VALKEY_REPLY_INTEGER:
 					data = (char *) palloc(sizeof(char) * 64);
-					snprintf(key, 64, "%lld", dreply->integer);
+					snprintf(data, 64, "%lld", dreply->integer);
 					break;
 
 				case VALKEY_REPLY_STRING:
@@ -1698,8 +1965,6 @@ valkeyIterateForeignScanSingleton(ForeignScanState *node)
 					break;
 
 				case VALKEY_REPLY_ARRAY:
-					freeReplyObject(festate->reply);
-					valkeyFree(festate->context);
 					ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 									errmsg("not expecting array for a hash value or zset score")
 									));
@@ -1736,15 +2001,8 @@ valkeyEndForeignScan(ForeignScanState *node)
 	elog(NOTICE, "valkeyEndForeignScan");
 #endif
 
-	/* if festate is NULL, we are in EXPLAIN; nothing to do */
 	if (festate)
-	{
-		if (festate->reply)
-			freeReplyObject(festate->reply);
-
-		if (festate->context)
-			valkeyFree(festate->context);
-	}
+		valkeyDisconnect(festate->conn);
 }
 
 /*
@@ -1754,14 +2012,15 @@ valkeyEndForeignScan(ForeignScanState *node)
 static void
 valkeyReScanForeignScan(ForeignScanState *node)
 {
-	ValkeyFdwExecutionState *festate = (ValkeyFdwExecutionState *) node->fdw_state;
-
 #ifdef DEBUG
 	elog(NOTICE, "valkeyReScanForeignScan");
 #endif
 
-	if (festate->row > -1)
-		festate->row = 0;
+	/*
+	 * We only hold the latest batch of keys, so there is nothing to rewind to
+	 * and the scan has to start over.
+	 */
+	valkeyStartScan((ValkeyFdwExecutionState *) node->fdw_state);
 }
 
 static void
@@ -1779,7 +2038,7 @@ valkeyGetQual(Node *node, TupleDesc tupdesc, char **key, char **value, bool *pus
 		OpExpr	   *op = (OpExpr *) node;
 		Node	   *left,
 				   *right;
-		Index		varattno;
+		AttrNumber	varattno;
 
 		if (list_length(op->args) != 2)
 			return;
@@ -1793,21 +2052,20 @@ valkeyGetQual(Node *node, TupleDesc tupdesc, char **key, char **value, bool *pus
 
 		right = list_nth(op->args, 1);
 
-		if (IsA(right, Const))
+		/*
+		 * We can push down this qual if: - The operatory is TEXTEQ - The
+		 * qual is on the key column
+		 *
+		 * Check the operator before looking at the constant, which is only
+		 * known to be text if it matches.
+		 */
+		if (IsA(right, Const) && !((Const *) right)->constisnull &&
+			op->opfuncid == PROCID_TEXTEQ && varattno > 0)
 		{
-			StringInfoData buf;
-
-			initStringInfo(&buf);
-
-			/* And get the column and value... */
 			*key = NameStr(TupleDescAttr(tupdesc, varattno - 1)->attname);
 			*value = TextDatumGetCString(((Const *) right)->constvalue);
 
-			/*
-			 * We can push down this qual if: - The operatory is TEXTEQ - The
-			 * qual is on the key column
-			 */
-			if (op->opfuncid == PROCID_TEXTEQ && strcmp(*key, "key") == 0)
+			if (strcmp(*key, "key") == 0)
 				*pushdown = true;
 
 			return;
@@ -1999,13 +2257,8 @@ valkeyBeginForeignModify(ModifyTableState *mtstate,
 						int subplan_index,
 						int eflags)
 {
-	valkeyTableOptions    table_options;
-	valkeyContext        *context;
-	valkeyClusterContext *cc;
-	valkeyReply          *reply;
+	valkeyTableOptions table_options;
 	ValkeyFdwModifyState *fmstate;
-
-	struct timeval timeout = {1, 500000};
 	Relation	rel = rinfo->ri_RelationDesc;
 	ListCell   *lc;
 	Oid			typefnoid;
@@ -2018,26 +2271,14 @@ valkeyBeginForeignModify(ModifyTableState *mtstate,
 	elog(NOTICE, "valkeyBeginForeignModify");
 #endif
 
-	table_options.address = NULL;
-	table_options.port = 0;
-	table_options.password = NULL;
-	table_options.database = 0;
-	table_options.keyprefix = NULL;
-	table_options.keyset = NULL;
-	table_options.singleton_key = NULL;
-	table_options.table_type = PG_VALKEY_SCALAR_TABLE;
-
-
 	/* Fetch options  */
 	valkeyGetOptions(RelationGetRelid(rel),
 					&table_options);
 
 
-	fmstate = (ValkeyFdwModifyState *) palloc(sizeof(ValkeyFdwModifyState));
+	fmstate = (ValkeyFdwModifyState *) palloc0(sizeof(ValkeyFdwModifyState));
 	rinfo->ri_FdwState = fmstate;
 	fmstate->rel = rel;
-	fmstate->address = table_options.address;
-	fmstate->port = table_options.port;
 	fmstate->keyprefix = table_options.keyprefix;
 	fmstate->keyset = table_options.keyset;
 	fmstate->singleton_key = table_options.singleton_key;
@@ -2162,145 +2403,164 @@ valkeyBeginForeignModify(ModifyTableState *mtstate,
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
 
-	/* Finally, Connect to the server and set the Valkey execution context */
-	if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
+	/* Finally, connect to the server */
+	fmstate->conn = valkeyOpen(&table_options);
+}
+
+/*
+ * Store the elements of an array value under a key, which must not exist yet.
+ */
+static void
+valkeyStoreArray(ValkeyFdwModifyState *fmstate, char *key, char **vals, int nitems)
+{
+	ValkeyConn *conn = fmstate->conn;
+	valkeyReply *reply = NULL;
+
+	for (int i = 0; i < nitems; i++)
 	{
-		cc = valkeyClusterConnectWithTimeout(table_options.address, timeout, VALKEYCLUSTER_FLAG_NULL);
-
-		if (cc->err)
+		switch (fmstate->table_type)
 		{
-			valkeyClusterFree(cc);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed to connect to Valkey cluster: %s", cc->errstr)
-					 ));
+			case PG_VALKEY_SET_TABLE:
+				reply = valkeyExecChecked(conn, "could not add set member %s",
+										  vals[i], "SADD %s %s", key, vals[i]);
+				break;
+			case PG_VALKEY_LIST_TABLE:
+				reply = valkeyExecChecked(conn, "could not add value %s",
+										  vals[i], "RPUSH %s %s", key, vals[i]);
+				break;
+			case PG_VALKEY_HASH_TABLE:
+				/* the caller has checked that there is an even number */
+				reply = valkeyExecChecked(conn, "could not add key %s",
+										  vals[i], "HSET %s %s %s", key,
+										  vals[i], vals[i + 1]);
+				i++;
+				break;
+			case PG_VALKEY_ZSET_TABLE:
+
+				/*
+				 * score comes BEFORE value in ZADD, which seems slightly
+				 * perverse
+				 */
+				reply = valkeyExecChecked(conn, "could not add key %s",
+										  vals[i], "ZADD %s %d %s", key, i,
+										  vals[i]);
+				break;
+			default:
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("array values not supported for this type of table")
+						 ));
 		}
-	}
-	else
-	{
-		context = valkeyConnectWithTimeout(table_options.address,
-									  table_options.port, timeout);
-
-		if (context->err)
-		{
-			valkeyFree(context);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed to connect to Valkey: %s", context->errstr)
-					 ));
-		}
-	}
-
-	/* Authenticate */
-	if (table_options.password)
-	{
-		if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
-			reply = valkeyClusterCommand(cc, "AUTH %s", table_options.password);
-		else
-			reply = valkeyCommand(context, "AUTH %s", table_options.password);
-
-		if (!reply)
-		{
-			valkeyFree(context);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-			   errmsg("failed to authenticate to valkey: %s", context->errstr)
-					 ));
-		}
-
 		freeReplyObject(reply);
 	}
+}
 
-	/* Select the appropriate database */
-	if (table_options.protocol == VALKEY_CLUSTER || table_options.protocol == VALKEY_TLS_CLUSTER)
+/*
+ * Break up an array value into the strings to store in Valkey.
+ */
+static char **
+valkeyArrayItems(ValkeyFdwModifyState *fmstate, Datum value,
+				 FmgrInfo *flinfo, const char *nullmsg, int *nitems)
+{
+	Datum	   *elements;
+	bool	   *nulls;
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	char	  **vals;
+
+	get_typlenbyvalalign(fmstate->array_elem_type,
+						 &typlen, &typbyval, &typalign);
+
+	deconstruct_array(DatumGetArrayTypeP(value),
+					  fmstate->array_elem_type, typlen, typbyval,
+					  typalign, &elements, &nulls,
+					  nitems);
+
+	if (*nitems == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot store empty list in a Valkey table")
+				 ));
+
+	if (fmstate->table_type == PG_VALKEY_HASH_TABLE && *nitems % 2 != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot decompose odd number of items into a Valkey hash")
+				 ));
+
+	vals = palloc(*nitems * sizeof(char *));
+
+	for (int i = 0; i < *nitems; i++)
 	{
-		reply = valkeyClusterCommand(cc, "SELECT %d", table_options.database);
-		check_cluster_reply(reply, cc, ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION,
-							"failed to select database", NULL);
-		fmstate->cc = cc;
+		if (nulls[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("%s", nullmsg)));
+
+		vals[i] = OutputFunctionCall(flinfo, elements[i]);
 	}
+
+	return vals;
+}
+
+/*
+ * Is this row already present in a singleton key table?
+ *
+ * Not for list tables, as their elements don't have to be unique.
+ */
+static bool
+valkeySingletonHas(ValkeyFdwModifyState *fmstate, const char *message,
+				   const char *arg, const char *member)
+{
+	ValkeyConn *conn = fmstate->conn;
+	char	   *key = fmstate->singleton_key;
+	valkeyReply *reply = NULL;
+	bool		found;
+
+	switch (fmstate->table_type)
+	{
+		case PG_VALKEY_SCALAR_TABLE:
+			reply = valkeyExecChecked(conn, message, arg, "EXISTS %s", key);
+			break;
+		case PG_VALKEY_HASH_TABLE:
+			reply = valkeyExecChecked(conn, message, arg, "HEXISTS %s %s",
+									  key, member);
+			break;
+		case PG_VALKEY_SET_TABLE:
+			reply = valkeyExecChecked(conn, message, arg, "SISMEMBER %s %s",
+									  key, member);
+			break;
+		case PG_VALKEY_ZSET_TABLE:
+			/* rank, or nil */
+			reply = valkeyExecChecked(conn, message, arg, "ZRANK %s %s",
+									  key, member);
+			break;
+		case PG_VALKEY_LIST_TABLE:
+			return false;
+	}
+
+	if (fmstate->table_type == PG_VALKEY_ZSET_TABLE)
+		found = reply->type != VALKEY_REPLY_NIL;
 	else
-	{
-		reply = valkeyCommand(context, "SELECT %d", table_options.database);
-		check_reply(reply, context, ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION,
-					"failed to select database", NULL);
-		fmstate->context = context;
-	}
+		found = reply->type != VALKEY_REPLY_INTEGER || reply->integer != 0;
 	freeReplyObject(reply);
+
+	return found;
 }
 
-static void
-check_reply(valkeyReply *reply, valkeyContext *context, int error_code, char *message, char *arg)
+static bool
+valkeyKeyExists(ValkeyConn *conn, const char *message, const char *arg,
+				const char *key)
 {
-	char	   *err;
-	char	   *xmessage;
-	int         msglen;
+	valkeyReply *reply;
+	bool		found;
 
-	if (!reply)
-	{
-		err = pstrdup(context->errstr);
-		valkeyFree(context);
-	}
-	else if (reply->type == VALKEY_REPLY_ERROR)
-	{
-		err = pstrdup(reply->str);
-		freeReplyObject(reply);
-	}
-	else
-		return;
+	reply = valkeyExecChecked(conn, message, arg, "EXISTS %s", key);
+	found = reply->type != VALKEY_REPLY_INTEGER || reply->integer != 0;
+	freeReplyObject(reply);
 
-	msglen = strlen(message);
-	xmessage = palloc(msglen + 6);
-	strncpy(xmessage, message, msglen + 1);
-	strcat(xmessage, ": %s");
-
-	if (arg != NULL)
-		ereport(ERROR,
-				(errcode(error_code),
-				 errmsg(xmessage, arg, err)
-				 ));
-	else
-		ereport(ERROR,
-				(errcode(error_code),
-				 errmsg(xmessage, err)
-				 ));
-}
-
-static void
-check_cluster_reply(valkeyReply *reply, valkeyClusterContext *cc, int error_code, char *message, char *arg)
-{
-	char	   *err;
-	char	   *xmessage;
-	int         msglen;
-
-	if (!reply)
-	{
-		err = pstrdup(cc->errstr);
-		valkeyClusterFree(cc);
-	}
-	else if (reply->type == VALKEY_REPLY_ERROR)
-	{
-		err = pstrdup(reply->str);
-		freeReplyObject(reply);
-	}
-	else
-		return;
-
-	msglen = strlen(message);
-	xmessage = palloc(msglen + 6);
-	strncpy(xmessage, message, msglen + 1);
-	strcat(xmessage, ": %s");
-
-	if (arg != NULL)
-		ereport(ERROR,
-				(errcode(error_code),
-				 errmsg(xmessage, arg, err)
-				 ));
-	else
-		ereport(ERROR,
-				(errcode(error_code),
-				 errmsg(xmessage, err)
-				 ));
+	return found;
 }
 
 static TupleTableSlot *
@@ -2311,108 +2571,37 @@ valkeyExecForeignInsert(EState *estate,
 {
 	ValkeyFdwModifyState *fmstate =
 	(ValkeyFdwModifyState *) rinfo->ri_FdwState;
-	valkeyContext *context = fmstate->context;
-	valkeyClusterContext *cc = fmstate->cc;
-	valkeyReply *sreply = NULL;
+	ValkeyConn *conn = fmstate->conn;
+	valkeyReply *reply = NULL;
 	bool		isnull;
-	bool		iscluster = false;
 	Datum		key;
 	char	   *keyval;
-	char	   *extraval = "";	/* hash value or zset priority */
-
-	if (cc != NULL)
-		iscluster = true;
 
 #ifdef DEBUG
 	elog(NOTICE, "valkeyExecForeignInsert");
 #endif
 
 	key = slot_getattr(slot, 1, &isnull);
+	if (isnull)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot insert NULL into a Valkey table")
+				 ));
 	keyval = OutputFunctionCall(&fmstate->p_flinfo[0], key);
 
 	if (fmstate->singleton_key)
 	{
+		const char *message = "cannot insert value for key %s";
+		char	   *table_key = fmstate->singleton_key;
+		char	   *extraval = NULL;	/* hash value or zset priority */
 
-		char	   *rkeyval;
-
-		if (fmstate->table_type == PG_VALKEY_SCALAR_TABLE)
-			rkeyval = fmstate->singleton_key;
-		else
-			rkeyval = keyval;
-
-		/*
-		 * Check if key is there using EXISTS / HEXISTS / SISMEMBER / ZRANK.
-		 * It is not an error for a list type singleton as they don't have to
-		 * be unique.
-		 */
-
-
-		switch (fmstate->table_type)
-		{
-			case PG_VALKEY_SCALAR_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "EXISTS %s",		/* 1 or 0 */
-									fmstate->singleton_key);
-				else
-					sreply = valkeyCommand(context, "EXISTS %s",		/* 1 or 0 */
-									fmstate->singleton_key);
-				break;
-			case PG_VALKEY_HASH_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "HEXISTS %s %s",	/* 1 or 0 */
-									fmstate->singleton_key, keyval);
-				else
-					sreply = valkeyCommand(context, "HEXISTS %s %s",	/* 1 or 0 */
-									fmstate->singleton_key, keyval);
-				break;
-			case PG_VALKEY_SET_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "SISMEMBER %s %s",	/* 1 or 0 */
-									fmstate->singleton_key, keyval);
-				else
-					sreply = valkeyCommand(context, "SISMEMBER %s %s",	/* 1 or 0 */
-									fmstate->singleton_key, keyval);
-				break;
-			case PG_VALKEY_ZSET_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "ZRANK %s %s",	/* n or nil */
-									fmstate->singleton_key, keyval);
-				else
-					sreply = valkeyCommand(context, "ZRANK %s %s",	/* n or nil */
-									fmstate->singleton_key, keyval);
-				break;
-			case PG_VALKEY_LIST_TABLE:
-			default:
-				break;
-		}
-
-		if (fmstate->table_type != PG_VALKEY_LIST_TABLE)
-		{
-
-			bool		ok = true;
-
-			if (iscluster)
-				check_cluster_reply(sreply, cc, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failed checking key existence", NULL);
-			else
-				check_reply(sreply, context, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failed checking key existence", NULL);
-
-			if (fmstate->table_type != PG_VALKEY_ZSET_TABLE)
-				ok = sreply->type == VALKEY_REPLY_INTEGER &&
-					sreply->integer == 0;
-			else
-				ok = sreply->type == VALKEY_REPLY_NIL;
-
-			freeReplyObject(sreply);
-
-			if (!ok)
-			{
-				ereport(ERROR,
-						(errcode(ERRCODE_UNIQUE_VIOLATION),
-						 errmsg("key already exists: %s", rkeyval)));
-			}
-		}
+		if (valkeySingletonHas(fmstate, "failed checking key existence", NULL,
+							   keyval))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNIQUE_VIOLATION),
+					 errmsg("key already exists: %s",
+							fmstate->table_type == PG_VALKEY_SCALAR_TABLE ?
+							table_key : keyval)));
 
 		/* if OK add the value using SET / HSET / SADD / ZADD / RPUSH */
 
@@ -2424,42 +2613,31 @@ valkeyExecForeignInsert(EState *estate,
 			Datum		extra;
 
 			extra = slot_getattr(slot, 2, &isnull);
+			if (isnull)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot insert NULL into a Valkey table")
+						 ));
 			extraval = OutputFunctionCall(&fmstate->p_flinfo[1], extra);
 		}
 
 		switch (fmstate->table_type)
 		{
 			case PG_VALKEY_SCALAR_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "SET %s %s",
-									  fmstate->singleton_key, keyval);
-				else
-					sreply = valkeyCommand(context, "SET %s %s",
-									  fmstate->singleton_key, keyval);
+				reply = valkeyExecChecked(conn, message, keyval, "SET %s %s",
+										  table_key, keyval);
 				break;
 			case PG_VALKEY_SET_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "SADD %s %s",
-									  fmstate->singleton_key, keyval);
-				else
-					sreply = valkeyCommand(context, "SADD %s %s",
-									  fmstate->singleton_key, keyval);
+				reply = valkeyExecChecked(conn, message, keyval, "SADD %s %s",
+										  table_key, keyval);
 				break;
 			case PG_VALKEY_LIST_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "RPUSH %s %s",
-									  fmstate->singleton_key, keyval);
-				else
-					sreply = valkeyCommand(context, "RPUSH %s %s",
-									  fmstate->singleton_key, keyval);
+				reply = valkeyExecChecked(conn, message, keyval, "RPUSH %s %s",
+										  table_key, keyval);
 				break;
 			case PG_VALKEY_HASH_TABLE:
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "HSET %s %s %s",
-									  fmstate->singleton_key, keyval, extraval);
-				else
-					sreply = valkeyCommand(context, "HSET %s %s %s",
-								   fmstate->singleton_key, keyval, extraval);
+				reply = valkeyExecChecked(conn, message, keyval, "HSET %s %s %s",
+										  table_key, keyval, extraval);
 				break;
 			case PG_VALKEY_ZSET_TABLE:
 
@@ -2467,27 +2645,11 @@ valkeyExecForeignInsert(EState *estate,
 				 * score comes BEFORE value in ZADD, which seems slightly
 				 * perverse
 				 */
-				if (iscluster)
-					sreply = valkeyClusterCommand(cc, "ZADD %s %s %s",
-									  fmstate->singleton_key, extraval, keyval);
-				else
-					sreply = valkeyCommand(context, "ZADD %s %s %s",
-								   fmstate->singleton_key, extraval, keyval);
+				reply = valkeyExecChecked(conn, message, keyval, "ZADD %s %s %s",
+										  table_key, extraval, keyval);
 				break;
-			default:
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("insert not supported for this type of table")
-						 ));
 		}
-
-		if (iscluster)
-			check_cluster_reply(sreply, cc, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"cannot insert value for key %s", keyval);
-		else
-			check_reply(sreply, context, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"cannot insert value for key %s", keyval);
-		freeReplyObject(sreply);
+		freeReplyObject(reply);
 	}
 	else
 	{
@@ -2497,14 +2659,6 @@ valkeyExecForeignInsert(EState *estate,
 		 */
 
 		Datum		value;
-		char	   *valueval = NULL;
-		int			nitems;
-		Datum	   *elements;
-		bool	   *nulls;
-		int16		typlen;
-		bool		typbyval;
-		char		typalign;
-
 		bool		is_array = fmstate->array_elem_type != InvalidOid;
 
 		value = slot_getattr(slot, 2, &isnull);
@@ -2536,243 +2690,39 @@ valkeyExecForeignInsert(EState *estate,
 							keyval, fmstate->keyprefix)
 					 ));
 
-		/* Check if key is there using EXISTS  */
-		if (iscluster) {
-			sreply = valkeyClusterCommand(cc, "EXISTS %s",		/* 1 or 0 */
-							  keyval);
-			check_cluster_reply(sreply, cc, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"failed checking key existence", NULL);
-		}
-		else
-		{
-			sreply = valkeyCommand(context, "EXISTS %s",		/* 1 or 0 */
-							  keyval);
-			check_reply(sreply, context, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"failed checking key existence", NULL);
-		}
-
-		if (sreply->type != VALKEY_REPLY_INTEGER || sreply->integer != 0)
-		{
-			freeReplyObject(sreply);
+		if (valkeyKeyExists(conn, "failed checking key existence", NULL, keyval))
 			ereport(ERROR,
 					(errcode(ERRCODE_UNIQUE_VIOLATION),
 					 errmsg("key already exists: %s", keyval)));
-		}
-
-		freeReplyObject(sreply);
 
 		/* if OK add values using SET / HSET / SADD / ZADD / RPUSH */
 
 		if (fmstate->table_type == PG_VALKEY_SCALAR_TABLE)
 		{
 			/* everything else will be an array */
-			valueval = OutputFunctionCall(&fmstate->p_flinfo[1], value);
+			freeReplyObject(valkeyExecChecked(conn, "could not add key %s", keyval,
+											  "SET %s %s", keyval,
+											  OutputFunctionCall(&fmstate->p_flinfo[1],
+																 value)));
 		}
 		else
 		{
-			int			i;
+			int			nitems;
+			char	  **vals;
 
-			get_typlenbyvalalign(fmstate->array_elem_type,
-								 &typlen, &typbyval, &typalign);
-
-			deconstruct_array(DatumGetArrayTypeP(value),
-							  fmstate->array_elem_type, typlen, typbyval,
-							  typalign, &elements, &nulls,
-							  &nitems);
-
-			if (nitems == 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot store empty list in a Valkey table")
-						 ));
-
-			if (fmstate->table_type == PG_VALKEY_HASH_TABLE && nitems % 2 != 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot decompose odd number of items into a Valkey hash")
-						 ));
-
-			for (i = 0; i < nitems; i++)
-			{
-				if (nulls[i])
-					ereport(ERROR,
-							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("cannot insert NULL into a Valkey table")
-							 ));
-			}
-		}
-
-		switch (fmstate->table_type)
-		{
-			case PG_VALKEY_SCALAR_TABLE:
-				if (iscluster)
-				{
-					sreply = valkeyClusterCommand(cc, "SET %s %s",
-									  keyval, valueval);
-					check_cluster_reply(sreply, cc, ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"could not add key %s", keyval);
-				}
-				else
-				{
-					sreply = valkeyCommand(context, "SET %s %s",
-										  keyval, valueval);
-					check_reply(sreply, context,
-								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"could not add key %s", keyval);
-				}
-				freeReplyObject(sreply);
-				break;
-			case PG_VALKEY_SET_TABLE:
-				{
-					int			i;
-
-					for (i = 0; i < nitems; i++)
-					{
-						valueval = OutputFunctionCall(&fmstate->p_flinfo[1],
-													  elements[i]);
-						if (iscluster)
-						{
-							sreply = valkeyClusterCommand(cc, "SADD %s %s",
-											  keyval, valueval);
-							check_cluster_reply(sreply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add set member %s", valueval);
-						}
-						else
-						{
-							sreply = valkeyCommand(context, "SADD %s %s",
-											  keyval, valueval);
-							check_reply(sreply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"could not add set member %s", valueval);
-						}
-						freeReplyObject(sreply);
-					}
-				}
-				break;
-			case PG_VALKEY_LIST_TABLE:
-				{
-					int			i;
-
-					for (i = 0; i < nitems; i++)
-					{
-						valueval = OutputFunctionCall(&fmstate->p_flinfo[1],
-													  elements[i]);
-						if (iscluster)
-						{
-							sreply = valkeyClusterCommand(cc, "RPUSH %s %s",
-											  keyval, valueval);
-							check_cluster_reply(sreply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add value %s", valueval);
-						}
-						else
-						{
-							sreply = valkeyCommand(context, "RPUSH %s %s",
-												  keyval, valueval);
-							check_reply(sreply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"could not add value %s", valueval);
-						}
-					}
-				}
-				break;
-			case PG_VALKEY_HASH_TABLE:
-				{
-					int			i;
-					char	   *hk,
-							   *hv;
-
-					for (i = 0; i < nitems; i += 2)
-					{
-						hk = OutputFunctionCall(&fmstate->p_flinfo[1],
-												elements[i]);
-						hv = OutputFunctionCall(&fmstate->p_flinfo[1],
-												elements[i + 1]);
-						if (iscluster)
-						{
-							sreply = valkeyClusterCommand(cc, "HSET %s %s %s",
-											  keyval, hk, hv);
-							check_cluster_reply(sreply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add key %s", hk);
-						}
-						else
-						{
-							sreply = valkeyCommand(context, "HSET %s %s %s",
-											  keyval, hk, hv);
-							check_reply(sreply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add key %s", hk);
-						}
-						freeReplyObject(sreply);
-					}
-				}
-				break;
-			case PG_VALKEY_ZSET_TABLE:
-				{
-					int			i;
-					char		ibuff[100];
-
-					for (i = 0; i < nitems; i++)
-					{
-						valueval = OutputFunctionCall(&fmstate->p_flinfo[1],
-													  elements[i]);
-						sprintf(ibuff, "%d", i);
-
-						/*
-						 * score comes BEFORE value in ZADD, which seems
-						 * slightly perverse
-						 */
-						if (iscluster)
-						{
-							sreply = valkeyClusterCommand(cc, "ZADD %s %s %s",
-											  keyval, ibuff, valueval);
-							check_cluster_reply(sreply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add key %s", valueval);
-						}
-						else
-						{
-							sreply = valkeyCommand(context, "ZADD %s %s %s",
-												  keyval, ibuff, valueval);
-							check_reply(sreply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"could not add key %s", valueval);
-						}
-						freeReplyObject(sreply);
-					}
-				}
-				break;
-			default:
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("insert not supported for this type of table")
-						 ));
+			vals = valkeyArrayItems(fmstate, value, &fmstate->p_flinfo[1],
+									"cannot insert NULL into a Valkey table",
+									&nitems);
+			valkeyStoreArray(fmstate, keyval, vals, nitems);
 		}
 
 		/* if it's a keyset organized table, add key to keyset using SADD */
 
 		if (fmstate->keyset)
-		{
-			if (iscluster)
-			{
-				sreply = valkeyClusterCommand(cc, "SADD %s %s",
-								  fmstate->keyset, keyval);
-				check_cluster_reply(sreply, cc,
-					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"could not add keyset element %s", valueval);
-			}
-			else
-			{
-				sreply = valkeyCommand(context, "SADD %s %s",
-									  fmstate->keyset, keyval);
-				check_reply(sreply, context,
-							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"could not add keyset element %s", valueval);
-			}
-			freeReplyObject(sreply);
-		}
+			freeReplyObject(valkeyExecChecked(conn,
+											  "could not add keyset element %s",
+											  keyval, "SADD %s %s",
+											  fmstate->keyset, keyval));
 	}
 	return slot;
 }
@@ -2785,16 +2735,12 @@ valkeyExecForeignDelete(EState *estate,
 {
 	ValkeyFdwModifyState *fmstate =
 	(ValkeyFdwModifyState *) rinfo->ri_FdwState;
-	valkeyContext *context = fmstate->context;
-	valkeyClusterContext *cc = fmstate->cc;
-	bool		iscluster = false;
+	ValkeyConn *conn = fmstate->conn;
+	const char *message = "failed to delete key %s";
 	valkeyReply *reply = NULL;
 	bool		isNull;
 	Datum		datum;
 	char	   *keyval;
-
-	if (cc != NULL)
-		iscluster = true;
 
 #ifdef DEBUG
 	elog(NOTICE, "valkeyExecForeignDelete");
@@ -2814,36 +2760,20 @@ valkeyExecForeignDelete(EState *estate,
 		switch (fmstate->table_type)
 		{
 			case PG_VALKEY_SCALAR_TABLE:
-				if (iscluster)
-					reply = valkeyClusterCommand(cc, "DEL %s",
-									 fmstate->singleton_key);
-				else
-					reply = valkeyCommand(context, "DEL %s",
-									 fmstate->singleton_key);
+				reply = valkeyExecChecked(conn, message, keyval, "DEL %s",
+										  fmstate->singleton_key);
 				break;
 			case PG_VALKEY_SET_TABLE:
-				if (iscluster)
-					reply = valkeyClusterCommand(cc, "SREM %s %s",
-									 fmstate->singleton_key, keyval);
-				else
-					reply = valkeyCommand(context, "SREM %s %s",
-									 fmstate->singleton_key, keyval);
+				reply = valkeyExecChecked(conn, message, keyval, "SREM %s %s",
+										  fmstate->singleton_key, keyval);
 				break;
 			case PG_VALKEY_HASH_TABLE:
-				if (iscluster)
-					reply = valkeyClusterCommand(cc, "HDEL %s %s",
-									 fmstate->singleton_key, keyval);
-				else
-					reply = valkeyCommand(context, "HDEL %s %s",
-									 fmstate->singleton_key, keyval);
+				reply = valkeyExecChecked(conn, message, keyval, "HDEL %s %s",
+										  fmstate->singleton_key, keyval);
 				break;
 			case PG_VALKEY_ZSET_TABLE:
-				if (iscluster)
-					reply = valkeyClusterCommand(cc, "ZREM %s %s",
-									 fmstate->singleton_key, keyval);
-				else
-					reply = valkeyCommand(context, "ZREM %s %s",
-									 fmstate->singleton_key, keyval);
+				reply = valkeyExecChecked(conn, message, keyval, "ZREM %s %s",
+										  fmstate->singleton_key, keyval);
 				break;
 			default:
 				/* Note: List table has already generated an error */
@@ -2856,41 +2786,31 @@ valkeyExecForeignDelete(EState *estate,
 	else	/* not a singleton */
 	{
 		/* use DEL regardless of table type */
-		if (iscluster)
-			reply = valkeyClusterCommand(cc, "DEL %s", keyval);
-		else
-			reply = valkeyCommand(context, "DEL %s", keyval);
+		reply = valkeyExecChecked(conn, message, keyval, "DEL %s", keyval);
 	}
-
-	check_reply(reply, context,
-				ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-				"failed to delete key %s", keyval);
 	freeReplyObject(reply);
 
 	if (fmstate->keyset)
-	{
-		if (iscluster)
-		{
-			reply = valkeyClusterCommand(cc, "SREM %s %s",
-							 fmstate->keyset, keyval);
-			check_cluster_reply(reply, cc,
-					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"failed to delete keyset element %s", keyval);
-		}
-		else
-		{
-			reply = valkeyCommand(context, "SREM %s %s",
-								 fmstate->keyset, keyval);
-
-			check_reply(reply, context,
-						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failed to delete keyset element %s", keyval);
-		}
-		freeReplyObject(reply);
-
-	}
+		freeReplyObject(valkeyExecChecked(conn,
+										  "failed to delete keyset element %s",
+										  keyval, "SREM %s %s",
+										  fmstate->keyset, keyval));
 
 	return slot;
+}
+
+/* Copy the string in a reply, which is nil if the row has just vanished. */
+static char *
+valkeyReplyString(valkeyReply *reply, const char *key)
+{
+	if (reply->type != VALKEY_REPLY_STRING)
+	{
+		freeReplyObject(reply);
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+				 errmsg("key no longer exists: %s", key)));
+	}
+	return pstrdup(reply->str);
 }
 
 static TupleTableSlot *
@@ -2901,12 +2821,9 @@ valkeyExecForeignUpdate(EState *estate,
 {
 	ValkeyFdwModifyState *fmstate =
 	(ValkeyFdwModifyState *) rinfo->ri_FdwState;
-
-	valkeyContext        *context  = fmstate->context;
-	valkeyClusterContext *cc       = fmstate->cc;
-	valkeyReply          *ereply   = NULL;
-	bool                 iscluster = false;
-
+	ValkeyConn *conn = fmstate->conn;
+	char	   *table_key = fmstate->singleton_key;
+	valkeyReply *reply;
 	Datum		datum;
 	char	   *keyval;
 	char	   *newkey;
@@ -2916,9 +2833,6 @@ valkeyExecForeignUpdate(EState *estate,
 	ListCell   *lc = NULL;
 	int			flslot = 1;
 	int			nitems = 0;
-
-	if (cc != NULL)
-		iscluster = true;
 
 #ifdef DEBUG
 	elog(NOTICE, "valkeyExecForeignUpdate");
@@ -2964,46 +2878,10 @@ valkeyExecForeignUpdate(EState *estate,
 			 * must be a non-singleton non-scalar table. so it must be an
 			 * array.
 			 */
-			int			i;
-			Datum	   *elements;
-			bool	   *nulls;
-			int16		typlen;
-			bool		typbyval;
-			char		typalign;
-
-			get_typlenbyvalalign(fmstate->array_elem_type,
-								 &typlen, &typbyval, &typalign);
-
-			deconstruct_array(DatumGetArrayTypeP(datum),
-							  fmstate->array_elem_type, typlen, typbyval,
-							  typalign, &elements, &nulls,
-							  &nitems);
-
-			if (nitems == 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot store empty list in a Valkey table")
-						 ));
-
-			if (fmstate->table_type == PG_VALKEY_HASH_TABLE && nitems % 2 != 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot decompose odd number of items into a Valkey hash")
-						 ));
-
-			array_vals = palloc(nitems * sizeof(char *));
-
-			for (i = 0; i < nitems; i++)
-			{
-				if (nulls[i])
-					ereport(ERROR,
-							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("cannot set NULL in a Valkey table")
-							 ));
-
-				array_vals[i] = OutputFunctionCall(&fmstate->p_flinfo[flslot],
-												   elements[i]);
-			}
+			array_vals = valkeyArrayItems(fmstate, datum,
+										  &fmstate->p_flinfo[flslot],
+										  "cannot set NULL in a Valkey table",
+										  &nitems);
 		}
 
 		flslot++;
@@ -3015,79 +2893,23 @@ valkeyExecForeignUpdate(EState *estate,
 
 	if (strcmp(keyval, newkey) != 0)
 	{
-		bool		ok = true;
+		bool		exists;
 
-		ereply = NULL;
-
-		/* make sure the new key doesn't exist */
+		/*
+		 * Make sure the new key doesn't exist. For a singleton scalar the
+		 * "key" is really the value, so there is nothing to check.
+		 */
 		if (!fmstate->singleton_key)
-		{
-			if (iscluster)
-			{
-				ereply = valkeyClusterCommand(cc, "EXISTS %s", newkey);
-				ok = ereply->type == VALKEY_REPLY_INTEGER && ereply->integer == 0;
-				check_cluster_reply(ereply, cc,
-						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failed checking key existence %s", newkey);
-			}
-			else
-			{
-				ereply = valkeyCommand(context, "EXISTS %s", newkey);
-				ok = ereply->type == VALKEY_REPLY_INTEGER && ereply->integer == 0;
-				check_reply(ereply, context,
-						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failed checking key existence %s", newkey);
-			}
-		}
+			exists = valkeyKeyExists(conn, "failed checking key existence %s",
+									 newkey, newkey);
+		else if (fmstate->table_type != PG_VALKEY_SCALAR_TABLE)
+			exists = valkeySingletonHas(fmstate,
+										"failed checking key existence %s",
+										newkey, newkey);
 		else
-		{
-			switch (fmstate->table_type)
-			{
-				case PG_VALKEY_SET_TABLE:
-					if (iscluster)
-						ereply = valkeyClusterCommand(cc, "SISMEMBER %s %s",
-										  fmstate->singleton_key, newkey);
-					else
-						ereply = valkeyCommand(context, "SISMEMBER %s %s",
-										  fmstate->singleton_key, newkey);
-					break;
-				case PG_VALKEY_ZSET_TABLE:
-					if (iscluster)
-						ereply = valkeyClusterCommand(cc, "ZRANK %s %s",
-										  fmstate->singleton_key, newkey);
-					else
-						ereply = valkeyCommand(context, "ZRANK %s %s",
-										  fmstate->singleton_key, newkey);
-					break;
-				case PG_VALKEY_HASH_TABLE:
-					if (iscluster)
-						ereply = valkeyClusterCommand(cc, "HEXISTS %s %s",
-										  fmstate->singleton_key, newkey);
-					else
-						ereply = valkeyCommand(context, "HEXISTS %s %s",
-										  fmstate->singleton_key, newkey);
-					break;
-				default:
-					break;
-			}
-			if (fmstate->table_type != PG_VALKEY_SCALAR_TABLE)
-			{
-				if (fmstate->table_type != PG_VALKEY_ZSET_TABLE)
-					ok = ereply->type == VALKEY_REPLY_INTEGER &&
-						ereply->integer == 0;
-				else
-					ok = ereply->type == VALKEY_REPLY_NIL;
+			exists = false;
 
-				check_reply(ereply, context,
-							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"failed checking key existence %s", keyval);
-			}
-		}
-
-		if (ereply != NULL)
-			freeReplyObject(ereply);
-
-		if (!ok)
+		if (exists)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNIQUE_VIOLATION),
 					 errmsg("key already exists: %s", newkey)));
@@ -3100,78 +2922,22 @@ valkeyExecForeignUpdate(EState *estate,
 						(errcode(ERRCODE_UNIQUE_VIOLATION),
 					  errmsg("key prefix condition violation: %s", newkey)));
 
-			if (iscluster)
-			{
-				ereply = valkeyClusterCommand(cc, "RENAME %s %s", keyval, newkey);
-				check_cluster_reply(ereply, cc,
-						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failure renaming key %s", keyval);
-			} else {
-				ereply = valkeyCommand(context, "RENAME %s %s", keyval, newkey);
-				check_reply(ereply, context,
-						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failure renaming key %s", keyval);
-			}
-			freeReplyObject(ereply);
+			valkeyRenameKey(conn, keyval, newkey);
 
 			if (newval && fmstate->table_type == PG_VALKEY_SCALAR_TABLE)
-			{
-				if (iscluster)
-				{
-					ereply = valkeyClusterCommand(cc, "SET %s %s", newkey, newval);
-					check_cluster_reply(ereply, cc,
-							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"upating key %s", newkey);
-				}
-				else
-				{
-					ereply = valkeyCommand(context, "SET %s %s", newkey, newval);
-
-					check_reply(ereply, context,
-								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"upating key %s", newkey);
-				}
-				freeReplyObject(ereply);
-			}
+				freeReplyObject(valkeyExecChecked(conn, "upating key %s", newkey,
+												  "SET %s %s", newkey, newval));
 
 			if (fmstate->keyset)
 			{
-				if (iscluster)
-				{
-					ereply = valkeyClusterCommand(cc, "SREM %s %s", fmstate->keyset,
-									  keyval);
-					check_cluster_reply(ereply, cc,
-							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"deleting keyset element %s", keyval);
-				}
-				else
-				{
-					ereply = valkeyCommand(context, "SREM %s %s", fmstate->keyset,
-									  keyval);
-					check_reply(ereply, context,
-								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"deleting keyset element %s", keyval);
-				}
-				freeReplyObject(ereply);
-
-				if (iscluster)
-				{
-					ereply = valkeyClusterCommand(cc, "SADD %s %s", fmstate->keyset,
-									  newkey);
-					check_cluster_reply(ereply, cc,
-							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"adding keyset element %s", newkey);
-				}
-				else
-				{
-					ereply = valkeyCommand(context, "SADD %s %s", fmstate->keyset,
-										  newkey);
-
-					check_reply(ereply, context,
-								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"adding keyset element %s", newkey);
-				}
-				freeReplyObject(ereply);
+				freeReplyObject(valkeyExecChecked(conn,
+												  "deleting keyset element %s",
+												  keyval, "SREM %s %s",
+												  fmstate->keyset, keyval));
+				freeReplyObject(valkeyExecChecked(conn,
+												  "adding keyset element %s",
+												  newkey, "SADD %s %s",
+												  fmstate->keyset, newkey));
 			}
 		}
 		else	/* is a singleton */
@@ -3179,191 +2945,54 @@ valkeyExecForeignUpdate(EState *estate,
 			switch (fmstate->table_type)
 			{
 				case PG_VALKEY_SCALAR_TABLE:
-					if (iscluster)
-					{
-						ereply = valkeyClusterCommand(cc, "SET %s %s",
-										  fmstate->singleton_key, newkey);
-						check_cluster_reply(ereply, cc,
-								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"setting value %s", newkey);
-					}
-					else
-					{
-						ereply = valkeyCommand(context, "SET %s %s",
-											  fmstate->singleton_key, newkey);
-						check_reply(ereply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting value %s", newkey);
-					}
-					freeReplyObject(ereply);
+					freeReplyObject(valkeyExecChecked(conn, "setting value %s",
+													  newkey, "SET %s %s",
+													  table_key, newkey));
 					break;
 				case PG_VALKEY_SET_TABLE:
-					if (iscluster)
-					{
-						ereply = valkeyClusterCommand(cc, "SREM %s %s",
-										  fmstate->singleton_key, keyval);
-						check_cluster_reply(ereply, cc,
-								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"removing value %s", keyval);
-					}
-					else
-					{
-						ereply = valkeyCommand(context, "SREM %s %s",
-										  fmstate->singleton_key, keyval);
-						check_reply(ereply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing value %s", keyval);
-					}
-					freeReplyObject(ereply);
-					if (iscluster)
-					{
-						ereply = valkeyClusterCommand(cc, "SADD %s %s",
-										  fmstate->singleton_key, newkey);
-						check_cluster_reply(ereply, cc,
-								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"setting value %s", newkey);
-					}
-					else
-					{
-						ereply = valkeyCommand(context, "SADD %s %s",
-										  fmstate->singleton_key, newkey);
-						check_reply(ereply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting value %s", newkey);
-					}
-					freeReplyObject(ereply);
+					freeReplyObject(valkeyExecChecked(conn, "removing value %s",
+													  keyval, "SREM %s %s",
+													  table_key, keyval));
+					freeReplyObject(valkeyExecChecked(conn, "setting value %s",
+													  newkey, "SADD %s %s",
+													  table_key, newkey));
 					break;
 				case PG_VALKEY_ZSET_TABLE:
+					if (!newval)
 					{
-						char	   *priority = newval;
-
-						if (!priority)
-						{
-							if (iscluster)
-							{
-								ereply = valkeyClusterCommand(cc, "ZSCORE %s %s",
-												  fmstate->singleton_key,
-												  keyval);
-								check_cluster_reply(ereply, cc,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"getting score for key %s", keyval);
-							}
-							else
-							{
-								ereply = valkeyCommand(context, "ZSCORE %s %s",
-												  fmstate->singleton_key,
-												  keyval);
-								check_reply(ereply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"getting score for key %s", keyval);
-							}
-							priority = pstrdup(ereply->str);
-							freeReplyObject(ereply);
-						}
-						if (iscluster)
-						{
-							ereply = valkeyClusterCommand(cc, "ZREM %s %s",
-												  fmstate->singleton_key, keyval);
-							check_cluster_reply(ereply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing set element %s", keyval);
-						}
-						else
-						{
-							ereply = valkeyCommand(context, "ZREM %s %s",
-												  fmstate->singleton_key, keyval);
-							check_reply(ereply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"removing set element %s", keyval);
-						}
-						freeReplyObject(ereply);
-
-						if (iscluster)
-						{
-							ereply = valkeyClusterCommand(cc, "ZADD %s %s %s",
-												  fmstate->singleton_key,
-												  priority, newkey);
-							check_cluster_reply(ereply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting element %s", newkey);
-						}
-						else
-						{
-							ereply = valkeyCommand(context, "ZADD %s %s %s",
-												  fmstate->singleton_key,
-												  priority, newkey);
-							check_reply(ereply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"setting element %s", newkey);
-						}
-						freeReplyObject(ereply);
+						/* keep the priority */
+						reply = valkeyExecChecked(conn, "getting score for key %s",
+												  keyval, "ZSCORE %s %s",
+												  table_key, keyval);
+						newval = valkeyReplyString(reply, keyval);
+						freeReplyObject(reply);
 					}
+					freeReplyObject(valkeyExecChecked(conn,
+													  "removing set element %s",
+													  keyval, "ZREM %s %s",
+													  table_key, keyval));
+					freeReplyObject(valkeyExecChecked(conn, "setting element %s",
+													  newkey, "ZADD %s %s %s",
+													  table_key, newval, newkey));
 					break;
 				case PG_VALKEY_HASH_TABLE:
+					if (!newval)
 					{
-						char	   *nval = newval;
-
-						if (!nval)
-						{
-							if (iscluster)
-							{
-								ereply = valkeyClusterCommand(cc, "HGET %s %s",
-												  fmstate->singleton_key,
-												  keyval);
-								check_cluster_reply(ereply, cc,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"fetching value for key %s", keyval);
-							}
-							else
-							{
-								ereply = valkeyCommand(context, "HGET %s %s",
-													  fmstate->singleton_key,
-													  keyval);
-								check_reply(ereply, context,
-										  ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-											"fetching vcalue for key %s", keyval);
-							}
-							nval = pstrdup(ereply->str);
-							freeReplyObject(ereply);
-						}
-						if (iscluster)
-						{
-							ereply = valkeyClusterCommand(cc, "HDEL %s %s",
-												  fmstate->singleton_key, keyval);
-							check_cluster_reply(ereply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing hash element %s", keyval);
-						}
-						else
-						{
-							ereply = valkeyCommand(context, "HDEL %s %s",
-												  fmstate->singleton_key, keyval);
-							check_reply(ereply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"removing hash element %s", keyval);
-						}
-						freeReplyObject(ereply);
-
-						if (iscluster)
-						{
-							ereply = valkeyClusterCommand(cc, "HSET %s %s %s",
-												  fmstate->singleton_key, newkey,
-												  nval);
-							check_cluster_reply(ereply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"adding hash element %s", newkey);
-						}
-						else
-						{
-							ereply = valkeyCommand(context, "HSET %s %s %s",
-												  fmstate->singleton_key, newkey,
-												  nval);
-							check_reply(ereply, context,
-										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"adding hash element %s", newkey);
-						}
-						freeReplyObject(ereply);
+						/* keep the value */
+						reply = valkeyExecChecked(conn, "fetching value for key %s",
+												  keyval, "HGET %s %s",
+												  table_key, keyval);
+						newval = valkeyReplyString(reply, keyval);
+						freeReplyObject(reply);
 					}
+					freeReplyObject(valkeyExecChecked(conn,
+													  "removing hash element %s",
+													  keyval, "HDEL %s %s",
+													  table_key, keyval));
+					freeReplyObject(valkeyExecChecked(conn,
+													  "adding hash element %s",
+													  newkey, "HSET %s %s %s",
+													  table_key, newkey, newval));
 					break;
 				default:
 					break;
@@ -3375,183 +3004,32 @@ valkeyExecForeignUpdate(EState *estate,
 		if (!fmstate->singleton_key)
 		{
 			Assert(fmstate->table_type == PG_VALKEY_SCALAR_TABLE);
-			if (iscluster)
-				ereply = valkeyClusterCommand(cc, "SET %s %s", keyval, newval);
-			else
-				ereply = valkeyCommand(context, "SET %s %s", keyval, newval);
+			reply = valkeyExecChecked(conn, "setting key %s", keyval,
+									  "SET %s %s", keyval, newval);
 		}
+		else if (fmstate->table_type == PG_VALKEY_ZSET_TABLE)
+			reply = valkeyExecChecked(conn, "setting key %s", keyval,
+									  "ZADD %s %s %s", table_key, newval, keyval);
+		else if (fmstate->table_type == PG_VALKEY_HASH_TABLE)
+			reply = valkeyExecChecked(conn, "setting key %s", keyval,
+									  "HSET %s %s %s", table_key, keyval, newval);
 		else
-		{
-			if (fmstate->table_type == PG_VALKEY_ZSET_TABLE)
-				if (iscluster)
-					ereply = valkeyClusterCommand(cc, "ZADD %s %s %s",
-									  fmstate->singleton_key, "0", newval);
-				else
-					ereply = valkeyCommand(context, "ZADD %s %s %s",
-									  fmstate->singleton_key, newval, keyval);
-			else if (fmstate->table_type == PG_VALKEY_HASH_TABLE)
-				if (iscluster)
-					ereply = valkeyClusterCommand(cc, "HSET %s %s %s",
-									  fmstate->singleton_key, keyval, newval);
-				else
-					ereply = valkeyCommand(context, "HSET %s %s %s",
-									  fmstate->singleton_key, keyval, newval);
-			else
-				elog(ERROR, "impossible update");		/* should not happen */
-		}
+			elog(ERROR, "impossible update");		/* should not happen */
 
-		if (iscluster)
-			check_cluster_reply(ereply, cc,
-					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"setting key %s", keyval);
-		else
-			check_reply(ereply, context,
-					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"setting key %s", keyval);
-		freeReplyObject(ereply);
+		freeReplyObject(reply);
 	}
 
 	if (array_vals)
 	{
-
 		Assert(!fmstate->singleton_key);
 
-		if (iscluster)
-		{
-			ereply = valkeyClusterCommand(cc, "DEL %s ", newkey);
-			check_cluster_reply(ereply, cc,
-					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"could not delete key %s", newkey);
-		}
-		else
-		{
-			ereply = valkeyCommand(context, "DEL %s ", newkey);
-			check_reply(ereply, context,
-					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"could not delete key %s", newkey);
-		}
-		freeReplyObject(ereply);
-
-		switch (fmstate->table_type)
-		{
-			case PG_VALKEY_SET_TABLE:
-				{
-					int			i;
-
-					for (i = 0; i < nitems; i++)
-					{
-						if (iscluster)
-						{
-							ereply = valkeyClusterCommand(cc, "SADD %s %s",
-											  newkey, array_vals[i]);
-							check_cluster_reply(ereply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add element %s", array_vals[i]);
-						}
-						else
-						{
-							ereply = valkeyCommand(context, "SADD %s %s",
-											  newkey, array_vals[i]);
-							check_reply(ereply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add element %s", array_vals[i]);
-						}
-						freeReplyObject(ereply);
-					}
-				}
-				break;
-			case PG_VALKEY_LIST_TABLE:
-				{
-					int			i;
-
-					for (i = 0; i < nitems; i++)
-					{
-						ereply = valkeyCommand(context, "RPUSH %s %s",
-											  newkey, array_vals[i]);
-						check_reply(ereply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add value %s", array_vals[i]);
-						freeReplyObject(ereply);
-					}
-				}
-				break;
-			case PG_VALKEY_HASH_TABLE:
-				{
-					int			i;
-					char	   *hk,
-							   *hv;
-
-					for (i = 0; i < nitems; i += 2)
-					{
-						hk = array_vals[i];
-						hv = array_vals[i + 1];
-						if (iscluster)
-						{
-							ereply = valkeyClusterCommand(cc, "HSET %s %s %s",
-											  newkey, hk, hv);
-							check_cluster_reply(ereply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add key %s", hk);
-						}
-						else
-						{
-							ereply = valkeyCommand(context, "HSET %s %s %s",
-											  newkey, hk, hv);
-							check_reply(ereply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add key %s", hk);
-						}
-						freeReplyObject(ereply);
-					}
-				}
-				break;
-			case PG_VALKEY_ZSET_TABLE:
-				{
-					int			i;
-					char		ibuff[100];
-					char	   *zval;
-
-					for (i = 0; i < nitems; i++)
-					{
-						zval = array_vals[i];
-						sprintf(ibuff, "%d", i);
-
-						/*
-						 * score comes BEFORE value in ZADD, which seems
-						 * slightly perverse
-						 */
-						if (iscluster)
-						{
-							ereply = valkeyClusterCommand(cc, "ZADD %s %s %s",
-											  newkey, ibuff, zval);
-							check_cluster_reply(ereply, cc,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add key %s", zval);
-						}
-						else
-						{
-							ereply = valkeyCommand(context, "ZADD %s %s %s",
-											  newkey, ibuff, zval);
-							check_reply(ereply, context,
-									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"could not add key %s", zval);
-						}
-						freeReplyObject(ereply);
-					}
-				}
-				break;
-			default:
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("update not supported for this type of table")
-						 ));
-		}
-
+		freeReplyObject(valkeyExecChecked(conn, "could not delete key %s", newkey,
+										  "DEL %s", newkey));
+		valkeyStoreArray(fmstate, newkey, array_vals, nitems);
 	}
 
 	return slot;
 }
-
 
 static void
 valkeyEndForeignModify(EState *estate,
@@ -3560,13 +3038,10 @@ valkeyEndForeignModify(EState *estate,
 	ValkeyFdwModifyState *fmstate = (ValkeyFdwModifyState *) rinfo->ri_FdwState;
 
 #ifdef DEBUG
-	elog(NOTICE, "valkeyEndForeignScan");
+	elog(NOTICE, "valkeyEndForeignModify");
 #endif
 
-	/* if fmstate is NULL, we are in EXPLAIN; nothing to do */
-	if (fmstate)
-	{
-		if (fmstate->context)
-			valkeyFree(fmstate->context);
-	}
+	/* there is no connection if this is just an EXPLAIN */
+	if (fmstate && fmstate->conn)
+		valkeyDisconnect(fmstate->conn);
 }

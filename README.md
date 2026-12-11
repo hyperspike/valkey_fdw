@@ -15,21 +15,25 @@ warned!
 Building
 --------
 
-To build the code, you need the hivalkey C interface to Valkey installed
-on your system. You can checkout the libvalkey from
-https://github.com/valkey-io/libvalkey
-or it might be available for your OS as it is for Fedora, for example.
+PostgreSQL 17, 18 and 19 are supported, all from the same source.
+
+To build the code, you need OpenSSL and the libvalkey C interface to Valkey
+installed on your system. You can get libvalkey from
+https://github.com/valkey-io/libvalkey. Version 0.3 or later is required, 0.5.0
+is what we test with, and it must be built with TLS support:
+
+    make USE_TLS=1 install
 
 Once that's done, the extension can be built with:
 
-    PATH=/usr/local/pgsql17/bin/:$PATH make USE_PGXS=1
-    sudo PATH=/usr/local/pgsql17/bin/:$PATH make USE_PGXS=1 install
+    PATH=/usr/local/pgsql18/bin/:$PATH make USE_PGXS=1
+    sudo PATH=/usr/local/pgsql18/bin/:$PATH make USE_PGXS=1 install
 
-(assuming you have PostgreSQL 17.0 in /usr/local/pgsql17).
+(assuming you have PostgreSQL 18 in /usr/local/pgsql18).
 
-You will need to have the right branch checked out to match the PostgreSQL
-release you are building against, as the FDW API has changed from release
-to release.
+Alternatively, build an image based on the official PostgreSQL one:
+
+    docker build --build-arg PG_MAJOR=18 -t postgres-valkey .
 
 Dave has tested the original on Mac OS X 10.6 only, and Andrew on Fedora and
 Suse. Other *nix's should also work.
@@ -63,19 +67,50 @@ Limitations
     using the returned elements in order to perform operations that are safe
     when re-applied multiple times.
 
-  The FDW makes no attempt to detect this situation. Users should be aware of
-  the possibility.
+  The FDW makes no attempt to detect this situation in plain queries. Users
+  should be aware of the possibility. INSERT and UPDATE statements do remove
+  duplicates, and list all the keys before making any changes, so that they
+  don't process the keys they write themselves.
 
 Usage
 -----
 
 The following parameters can be set on a Valkey foreign server:
 
-address:	The address or hostname of the Valkey server.
+address:	The address or hostname of the Valkey server. For a cluster, this
+		can be a comma separated list of nodes to try, each optionally with
+		its own port, as in 'node1:7000,node2:7000'.
 	 	Default: 127.0.0.1
 
 port:		The port number on which the Valkey server is listening.
      		Default: 6379
+
+cluster:	Whether the server is part of a Valkey cluster. See below.
+		Default: false
+
+tls:		Whether to connect using TLS. The options below require it.
+		Default: false
+
+tls_verify:	How to check the server's certificate: 'full' requires it to be
+		signed by a trusted CA and issued to the host we connect to, 'ca'
+		only checks the CA, and 'none' checks nothing.
+		Default: full
+
+tls_server_name: The host name to expect in the certificate, and to ask the
+		server for (SNI).
+		Default: the address connected to
+
+tls_ca_file:	File with the trusted CA certificates.
+tls_ca_dir:	Directory with the trusted CA certificates, as prepared by
+		"openssl rehash".
+		Default: the system's CA certificates
+
+tls_cert_file:	File with the client certificate, and any intermediate ones.
+tls_key_file:	File with its private key, which can't have a passphrase.
+		Default: no client certificate
+
+The files are read by the PostgreSQL server, with the privileges of the user it
+runs as, so only superusers may set those options.
 
 The following parameters can be set on a Valkey foreign table:
 
@@ -107,11 +142,37 @@ in the case of lists sets and scalars, rows with key and value text columns
 for hashes, and rows with a value text columns and an optional numeric score
 column for zsets.
 
-The following parameter can be set on a user mapping for a Valkey
+The following parameters can be set on a user mapping for a Valkey
 foreign server:
+
+username:	The ACL user to authenticate as. Requires a password.
+     Default: none, meaning the default user
 
 password:	The password to authenticate to the Valkey server with.
      Default: <none>
+
+Clusters
+--------
+
+With the cluster option, commands are sent to whichever node holds the key, and
+scans visit every primary. The nodes are discovered from those in the address
+option, so they must be reachable from the PostgreSQL server at the addresses
+they announce. Some things to be aware of:
+
+- With TLS, every node's certificate is checked against the address that the
+  node announces, which often is an IP address. If the certificates only contain
+  host names, either have the nodes announce those (cluster-announce-hostname and
+  cluster-preferred-endpoint-type) or set tls_server_name to a name that all the
+  certificates share.
+
+- Databases other than 0 need Valkey 9 or later, with cluster-databases set.
+
+- Updating the key column usually moves the value to a different hash slot,
+  which RENAME can't do. It is copied and then deleted instead, preserving its
+  expiry. If that gets interrupted both keys may remain.
+
+- If a node fails during a scan then the query fails, rather than returning only
+  some of the rows. While slots are being migrated a scan may return keys twice.
 
 Insert, Update and Delete
 -------------------------
@@ -171,14 +232,32 @@ Example
     DELETE from myvalkey_s_hash
         WHERE key = 'prop2';
 
+A cluster using TLS and client certificates:
+
+	CREATE SERVER valkey_cluster
+		FOREIGN DATA WRAPPER valkey_fdw
+		OPTIONS (address 'node1.example.com,node2.example.com',
+		         cluster 'true',
+		         tls 'true',
+		         tls_ca_file '/etc/valkey/ca.crt',
+		         tls_cert_file '/etc/valkey/client.crt',
+		         tls_key_file '/etc/valkey/client.key');
+
+	CREATE USER MAPPING FOR PUBLIC
+		SERVER valkey_cluster
+		OPTIONS (username 'postgres', password 'secret');
+
 Testing
 -------
 
-The tests for 9.2 and later assume that you have access to a valkey server
-on the localmachine with no password, and uses database 15, which must be empty,
-and that the valkey-cli program is in the PATH when it is run.
-The test script checks that the database is empty before it tries to
-populate it, and it cleans up afterwards.
+The easiest way to run the tests is with Docker. This runs them against a single
+server and a cluster, both with and without TLS:
+
+    docker build --build-arg PG_MAJOR=18 --target test .
+
+To do the same without Docker, install the extension and run test/run.sh, with
+valkey-server, valkey-cli, openssl and the PostgreSQL programs in the PATH. It
+starts all the servers it needs.
 
 
 Authors
